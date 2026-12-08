@@ -8,6 +8,10 @@
   <strong>Clean-room Rust + WebGPU + WebAssembly engine for playing your own copy of 1992 <em>JezzBall</em> on any device—with bug fixes, modern physics modes, and shader effects.</strong>
 </p>
 
+<p align="center">
+  <a href="https://pipebrain.github.io/jazzbell/"><strong>▶ Play Live on GitHub Pages (pipebrain.github.io/jazzbell)</strong></a>
+</p>
+
 ---
 
 ## Highlights
@@ -26,7 +30,13 @@
 | `crates/jazzbell-wasm` | `wasm-bindgen` + `wgpu` instanced WGSL renderer and browser bridge. |
 | `crates/jazzbell-icons` | Deterministic `resvg` brand pipeline generating `favicon.svg`, multi-resolution `favicon.ico`, `apple-touch-icon.png` (`180×180`), and standard + maskable Android/PWA icons (`192×192`, `512×512`) from `assets/brand/*.svg`. |
 
-## Quick Start
+## Play Now
+
+- **Live Web App (Desktop, iOS & Android PWA):** [https://pipebrain.github.io/jazzbell/](https://pipebrain.github.io/jazzbell/)
+  - Served over HTTPS (satisfying WebGPU's secure-context requirement on mobile and desktop browsers, with automatic WebGL2 fallback).
+  - Any `JEZZBALL.EXE`, `WEP4UTIL.DLL`, or `.WAV` file you import is parsed 100% locally in WebAssembly and cached in your browser's IndexedDB—nothing is ever uploaded.
+
+## Local Development
 
 ### 1. Run Native Unit Tests & Regenerate Icons
 

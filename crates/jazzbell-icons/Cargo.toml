@@ -1,0 +1,11 @@
+[package]
+name = "jazzbell-icons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Deterministic SVG-to-PWA/favicon/iOS/Android icon suite generator for JazzBell"
+
+[dependencies]
+resvg.workspace = true

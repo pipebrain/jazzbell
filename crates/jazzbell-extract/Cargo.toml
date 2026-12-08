@@ -1,0 +1,9 @@
+[package]
+name = "jazzbell-extract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Win16 NE / Win32 PE / WAV resource extractor for Bring-Your-Own JEZZBALL.EXE"
+
+[dependencies]

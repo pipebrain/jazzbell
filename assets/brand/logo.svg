@@ -1,0 +1,165 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <clipPath id="card-clip">
+      <rect x="12" y="12" width="488" height="488" rx="112" />
+    </clipPath>
+    <clipPath id="atom-clip">
+      <circle cx="324" cy="240" r="116" />
+    </clipPath>
+
+    <radialGradient id="bg-grad" cx="65%" cy="42%" r="78%">
+      <stop offset="0%" stop-color="#15254E" />
+      <stop offset="55%" stop-color="#0B132B" />
+      <stop offset="100%" stop-color="#050814" />
+    </radialGradient>
+
+    <linearGradient id="captured-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#040A17" />
+      <stop offset="100%" stop-color="#07192E" />
+    </linearGradient>
+
+    <linearGradient id="rim-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4EEBFF" stop-opacity="0.7" />
+      <stop offset="45%" stop-color="#29488A" stop-opacity="0.35" />
+      <stop offset="100%" stop-color="#FF2E4C" stop-opacity="0.45" />
+    </linearGradient>
+
+    <linearGradient id="pearl-grad" x1="20%" y1="15%" x2="85%" y2="88%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="55%" stop-color="#E4ECF9" />
+      <stop offset="100%" stop-color="#9FB4D6" />
+    </linearGradient>
+
+    <linearGradient id="crimson-grad" x1="15%" y1="10%" x2="88%" y2="90%">
+      <stop offset="0%" stop-color="#FF4757" />
+      <stop offset="48%" stop-color="#E60026" />
+      <stop offset="100%" stop-color="#8C001A" />
+    </linearGradient>
+
+    <radialGradient id="sphere-shade" cx="38%" cy="32%" r="68%" fx="34%" fy="28%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18" />
+      <stop offset="48%" stop-color="#0D1530" stop-opacity="0.0" />
+      <stop offset="78%" stop-color="#080D22" stop-opacity="0.44" />
+      <stop offset="100%" stop-color="#030510" stop-opacity="0.80" />
+    </radialGradient>
+
+    <linearGradient id="spec-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.86" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0" />
+    </linearGradient>
+
+    <linearGradient id="trail-grad" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FF3B4E" stop-opacity="0.0" />
+      <stop offset="60%" stop-color="#FF3B4E" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#00F0FF" stop-opacity="0.75" />
+    </linearGradient>
+  </defs>
+
+  <g clip-path="url(#card-clip)">
+    <!-- Base active chamber background -->
+    <rect x="12" y="12" width="488" height="488" fill="url(#bg-grad)" />
+
+    <!-- Captured left territory (x = 12..172) -->
+    <rect x="12" y="12" width="160" height="488" fill="url(#captured-grad)" />
+
+    <!-- Subtle diagonal hatch lines in captured territory -->
+    <g stroke="#0E2D4A" stroke-width="2.5" stroke-opacity="0.55">
+      <line x1="0" y1="80" x2="172" y2="-20" />
+      <line x1="0" y1="140" x2="172" y2="40" />
+      <line x1="0" y1="200" x2="172" y2="100" />
+      <line x1="0" y1="260" x2="172" y2="160" />
+      <line x1="0" y1="320" x2="172" y2="220" />
+      <line x1="0" y1="380" x2="172" y2="280" />
+      <line x1="0" y1="440" x2="172" y2="340" />
+      <line x1="0" y1="500" x2="172" y2="400" />
+      <line x1="0" y1="560" x2="172" y2="460" />
+    </g>
+
+    <!-- Active chamber arcade grid (x = 172..500) -->
+    <g stroke="#233C75" stroke-width="2" stroke-opacity="0.5">
+      <line x1="228" y1="12" x2="228" y2="500" />
+      <line x1="284" y1="12" x2="284" y2="500" />
+      <line x1="340" y1="12" x2="340" y2="500" />
+      <line x1="396" y1="12" x2="396" y2="500" />
+      <line x1="452" y1="12" x2="452" y2="500" />
+
+      <line x1="172" y1="68" x2="500" y2="68" />
+      <line x1="172" y1="124" x2="500" y2="124" />
+      <line x1="172" y1="180" x2="500" y2="180" />
+      <line x1="172" y1="236" x2="500" y2="236" />
+      <line x1="172" y1="292" x2="500" y2="292" />
+      <line x1="172" y1="348" x2="500" y2="348" />
+      <line x1="172" y1="404" x2="500" y2="404" />
+      <line x1="172" y1="460" x2="500" y2="460" />
+    </g>
+
+    <!-- Soft motion wake from emitter deflection to sphere -->
+    <line x1="184" y1="264" x2="324" y2="240" stroke="url(#trail-grad)" stroke-width="24" stroke-linecap="round" opacity="0.55" />
+
+    <!-- Neon Wall-Splitter Beam (x = 172, dual-headed up/down) -->
+    <!-- Multi-layer bloom (filter-free for universal crispness) -->
+    <line x1="172" y1="56" x2="172" y2="456" stroke="#00C8FF" stroke-width="46" stroke-opacity="0.12" stroke-linecap="round" />
+    <line x1="172" y1="56" x2="172" y2="456" stroke="#00E5FF" stroke-width="26" stroke-opacity="0.26" stroke-linecap="round" />
+    <line x1="172" y1="56" x2="172" y2="456" stroke="#4DF7FF" stroke-width="13" stroke-opacity="0.68" stroke-linecap="round" />
+    <line x1="172" y1="56" x2="172" y2="456" stroke="#F2FFFF" stroke-width="5.5" stroke-linecap="round" />
+
+    <!-- Growing Upper Splitter Arrow Head -->
+    <path d="M 172 30 L 208 82 L 184 72 L 172 88 L 160 72 L 136 82 Z" fill="#00E5FF" fill-opacity="0.32" />
+    <path d="M 172 36 L 200 77 L 181 69 L 172 80 L 163 69 L 144 77 Z" fill="#38F6FF" />
+    <path d="M 172 43 L 190 70 L 172 63 L 154 70 Z" fill="#FFFFFF" />
+
+    <!-- Growing Lower Splitter Arrow Head -->
+    <path d="M 172 482 L 208 430 L 184 440 L 172 424 L 160 440 L 136 430 Z" fill="#00E5FF" fill-opacity="0.32" />
+    <path d="M 172 476 L 200 435 L 181 443 L 172 432 L 163 443 L 144 435 Z" fill="#38F6FF" />
+    <path d="M 172 469 L 190 442 L 172 449 L 154 442 Z" fill="#FFFFFF" />
+
+    <!-- Deflection Impact Wave & Emitter Node at (172, 264) -->
+    <path d="M 184 222 A 48 48 0 0 1 184 306" fill="none" stroke="#00F0FF" stroke-width="6" stroke-linecap="round" stroke-opacity="0.75" />
+    <path d="M 194 236 A 34 34 0 0 1 194 292" fill="none" stroke="#FFB800" stroke-width="4" stroke-linecap="round" stroke-opacity="0.85" />
+    <circle cx="172" cy="264" r="18" fill="#00F0FF" fill-opacity="0.38" />
+    <polygon points="172,246 188,264 172,282 156,264" fill="#FFB800" />
+    <polygon points="172,252 182,264 172,276 162,264" fill="#FFF7CC" />
+
+    <!-- Kinetic Sparks -->
+    <polygon points="204,204 214,200 209,210 199,214" fill="#70FAFF" />
+    <polygon points="202,320 215,326 205,330 196,323" fill="#FFC933" />
+    <circle cx="148" cy="196" r="4" fill="#5CEEFF" opacity="0.85" />
+
+    <!-- Atom Ambient Drop Shadow -->
+    <circle cx="338" cy="262" r="116" fill="#02040B" fill-opacity="0.62" />
+    <!-- Atom Outer Warm/Cyan Halo -->
+    <circle cx="324" cy="240" r="123" fill="none" stroke="#00E5FF" stroke-width="8" stroke-opacity="0.14" />
+
+    <!-- Glossy Red & White Striped Jezz-Atom -->
+    <g clip-path="url(#atom-clip)">
+      <!-- Pearl White Base -->
+      <circle cx="324" cy="240" r="118" fill="url(#pearl-grad)" />
+
+      <!-- 3D Curved Crimson Barber-Pole Stripes (tilted -26 deg) -->
+      <g transform="rotate(-26 324 240)" fill="url(#crimson-grad)">
+        <!-- Top cap band -->
+        <path d="M 190 122 Q 324 146 458 122 L 458 168 Q 324 194 190 168 Z" />
+        <!-- Equator band -->
+        <path d="M 190 212 Q 324 242 458 212 L 458 266 Q 324 296 190 266 Z" />
+        <!-- Bottom cap band -->
+        <path d="M 190 310 Q 324 338 458 310 L 458 364 Q 324 388 190 364 Z" />
+      </g>
+
+      <!-- 3D Spherical Ambient & Core Shadow -->
+      <circle cx="324" cy="240" r="118" fill="url(#sphere-shade)" />
+
+      <!-- Cyan Neon Bounce Rim-Light on Left Limb -->
+      <path d="M 232 158 A 110 110 0 0 0 236 326" fill="none" stroke="#66F9FF" stroke-width="10" stroke-linecap="round" stroke-opacity="0.65" />
+
+      <!-- Studio Glass Specular Highlights -->
+      <ellipse cx="278" cy="176" rx="48" ry="24" transform="rotate(-32 278 176)" fill="url(#spec-grad)" />
+      <ellipse cx="264" cy="163" rx="17" ry="7.5" transform="rotate(-32 264 163)" fill="#FFFFFF" fill-opacity="0.94" />
+    </g>
+
+    <!-- Crisp Sphere Outline -->
+    <circle cx="324" cy="240" r="116" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2.5" />
+  </g>
+
+  <!-- Outer Rounded Squircle Bevel Border -->
+  <rect x="13.5" y="13.5" width="485" height="485" rx="110.5" fill="none" stroke="url(#rim-grad)" stroke-width="3" />
+</svg>

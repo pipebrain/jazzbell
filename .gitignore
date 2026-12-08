@@ -1,0 +1,17 @@
+/target/
+/web/pkg/
+.DS_Store
+*.exe
+*.EXE
+*.dll
+*.DLL
+*.hlp
+*.HLP
+*.wad
+*.WAD
+*.iso
+*.ISO
+*.img
+*.IMG
+node_modules/
+.worktrees/

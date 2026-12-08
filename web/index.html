@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#0B132B">
+  <meta name="description" content="JazzBell — Rust + WebGPU + WebAssembly engine for playing your copy of JezzBall on any device.">
+  <title>JazzBell</title>
+  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img
+        src="icons/logo.svg"
+        alt="JazzBell logo: red and white striped sphere deflecting off a neon cyan splitter beam"
+        width="40"
+        height="40"
+        fetchpriority="high"
+      >
+      <div class="brand-text">
+        <h1>JazzBell</h1>
+        <span id="gpu-badge" class="badge">Initializing GPU…</span>
+      </div>
+    </div>
+
+    <dl class="hud" aria-label="Game status">
+      <div class="hud-stat">
+        <dt>Level</dt>
+        <dd id="stat-level">1</dd>
+      </div>
+      <div class="hud-stat">
+        <dt>Lives</dt>
+        <dd id="stat-lives">2</dd>
+      </div>
+      <div class="hud-stat">
+        <dt>Captured</dt>
+        <dd><span id="stat-cleared">0</span>% <small>/ 75%</small></dd>
+      </div>
+      <div class="hud-stat">
+        <dt>Score</dt>
+        <dd id="stat-score">0</dd>
+      </div>
+    </dl>
+
+    <div class="actions">
+      <button type="button" id="btn-orient" class="btn btn-accent" aria-label="Toggle wall splitter orientation">
+        Axis: <strong id="orient-label">Vertical ↕</strong>
+      </button>
+      <button type="button" id="btn-open-settings" class="btn">
+        Assets &amp; Physics
+      </button>
+    </div>
+  </header>
+
+  <main class="stage-wrap">
+    <div class="canvas-frame">
+      <canvas id="chamber-canvas" width="1120" height="800" aria-label="JazzBell containment chamber"></canvas>
+
+      <div id="banner-overlay" class="banner" hidden>
+        <h2 id="banner-title">Chamber Secured!</h2>
+        <p id="banner-subtitle">75% containment threshold reached.</p>
+        <button type="button" id="btn-banner-action" class="btn btn-accent">Next Level</button>
+      </div>
+    </div>
+  </main>
+
+  <footer class="bottombar">
+    <p id="asset-status" class="asset-pill">Procedural Neo-1992 pack active — import your <code>JEZZBALL.EXE</code> anytime.</p>
+    <p class="controls-hint">
+      Desktop: Left-click fire · Right-click / <kbd>Space</kbd> rotate · Touch: Drag to aim &amp; flick axis, release to fire
+    </p>
+  </footer>
+
+  <dialog id="settings-dialog" closedby="any" aria-labelledby="dialog-title">
+    <div class="dialog-inner">
+      <div class="dialog-header">
+        <h2 id="dialog-title">Bring-Your-Own Assets &amp; Physics</h2>
+        <form method="dialog">
+          <button type="submit" class="btn" value="close">Close</button>
+        </form>
+      </div>
+
+      <section class="dialog-section" aria-labelledby="byoe-heading">
+        <h3 id="byoe-heading">Import Original <code>JEZZBALL.EXE</code></h3>
+        <p>
+          Drop your original 16-bit Windows <code>JEZZBALL.EXE</code>, <code>WEP4UTIL.DLL</code>, or <code>.WAV</code> files below.
+          Files are parsed locally in WebAssembly and cached in your browser's IndexedDB—nothing leaves your device.
+        </p>
+        <label class="file-drop" for="exe-input" id="drop-zone">
+          <span>Choose or drop <code>JEZZBALL.EXE</code> / <code>.DLL</code> / <code>.WAV</code></span>
+          <input id="exe-input" type="file" accept=".exe,.EXE,.dll,.DLL,.wav,.WAV">
+        </label>
+        <p id="dialog-asset-report" class="report-box" role="status">No external binary cached yet.</p>
+      </section>
+
+      <section class="dialog-section" aria-labelledby="physics-heading">
+        <h3 id="physics-heading">Physics Engine &amp; Bug-Fix Patches</h3>
+        <fieldset class="choice-group">
+          <legend>Simulation Backend</legend>
+          <label class="choice-card">
+            <input type="radio" name="physics-mode" value="classic" checked>
+            <span>
+              <strong>Classic 1992 (45° Grid Vector)</strong>
+              <small>Authentic constant-speed diagonal motion and independent dual splitter rays.</small>
+            </span>
+          </label>
+          <label class="choice-card">
+            <input type="radio" name="physics-mode" value="modern">
+            <span>
+              <strong>Modern Arcade (Continuous Vector + Elastic Momentum)</strong>
+              <small>Arbitrary bounce angles with elastic atom-to-atom collisions.</small>
+            </span>
+          </label>
+        </fieldset>
+
+        <div class="toggles">
+          <label class="toggle-row">
+            <input type="checkbox" id="chk-corner-fix" checked>
+            <span>Fix 1992 simultaneous X+Y corner-skimming reflection bug</span>
+          </label>
+          <label class="toggle-row">
+            <input type="checkbox" id="chk-atom-collide">
+            <span>Enable atom-to-atom collisions in Classic 1992 mode</span>
+          </label>
+        </div>
+
+        <div class="dialog-footer-actions">
+          <button type="button" id="btn-restart" class="btn">Restart Level 1</button>
+        </div>
+      </section>
+    </div>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

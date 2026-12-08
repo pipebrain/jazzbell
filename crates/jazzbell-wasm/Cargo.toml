@@ -1,0 +1,31 @@
+[package]
+name = "jazzbell-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WebGPU + WebGL2 WebAssembly frontend for JazzBell"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bytemuck.workspace = true
+jazzbell-extract = { path = "../jazzbell-extract" }
+jazzbell-sim = { path = "../jazzbell-sim" }
+wasm-bindgen.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook.workspace = true
+js-sys.workspace = true
+wasm-bindgen-futures.workspace = true
+wgpu.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
+workspace = true
+features = [
+    "Document",
+    "HtmlCanvasElement",
+    "Window",
+    "console",
+]

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <clipPath id="fav-card">
+      <rect x="1" y="1" width="62" height="62" rx="14" />
+    </clipPath>
+    <clipPath id="fav-atom">
+      <circle cx="40" cy="31" r="18" />
+    </clipPath>
+    <linearGradient id="fav-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#13234A" />
+      <stop offset="100%" stop-color="#060A18" />
+    </linearGradient>
+    <radialGradient id="fav-shade" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.2" />
+      <stop offset="55%" stop-color="#080D22" stop-opacity="0.0" />
+      <stop offset="100%" stop-color="#030510" stop-opacity="0.72" />
+    </radialGradient>
+  </defs>
+
+  <g clip-path="url(#fav-card)">
+    <rect x="1" y="1" width="62" height="62" fill="url(#fav-bg)" />
+    <rect x="1" y="1" width="17" height="62" fill="#040B17" />
+
+    <!-- High-contrast neon splitter beam for 16x16 / 32x32 legibility -->
+    <line x1="18" y1="9" x2="18" y2="63" stroke="#00E5FF" stroke-width="7" stroke-opacity="0.35" stroke-linecap="round" />
+    <line x1="18" y1="9" x2="18" y2="63" stroke="#52F8FF" stroke-width="3.5" stroke-linecap="round" />
+    <line x1="18" y1="9" x2="18" y2="63" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" />
+    <polygon points="18,3 26,14 18,11 10,14" fill="#52F8FF" />
+    <polygon points="18,28 23,33 18,38 13,33" fill="#FFC400" />
+
+    <!-- Bold Red/White Striped Jezz-Atom -->
+    <circle cx="41.5" cy="33.5" r="18" fill="#02040A" fill-opacity="0.6" />
+    <g clip-path="url(#fav-atom)">
+      <circle cx="40" cy="31" r="18.5" fill="#F2F6FF" />
+      <g transform="rotate(-26 40 31)" fill="#EB0029">
+        <rect x="18" y="13" width="44" height="7.5" />
+        <rect x="18" y="27.5" width="44" height="8.5" />
+        <rect x="18" y="43" width="44" height="7.5" />
+      </g>
+      <circle cx="40" cy="31" r="18.5" fill="url(#fav-shade)" />
+      <ellipse cx="33.5" cy="22" rx="6.5" ry="3.2" transform="rotate(-30 33.5 22)" fill="#FFFFFF" fill-opacity="0.88" />
+    </g>
+  </g>
+  <rect x="1.75" y="1.75" width="60.5" height="60.5" rx="13.25" fill="none" stroke="#3CE6FF" stroke-opacity="0.45" stroke-width="1.5" />
+</svg>

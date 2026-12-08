@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/jazzbell-extract",
+    "crates/jazzbell-sim",
+    "crates/jazzbell-wasm",
+    "crates/jazzbell-icons",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/pipebrain/jazzbell"
+
+[workspace.dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+console_error_panic_hook = "0.1.7"
+js-sys = "0.3.107"
+resvg = { version = "0.51.0", default-features = false }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4.76"
+web-sys = "0.3.107"
+wgpu = { version = "31.0.1", default-features = false, features = ["wgsl", "webgpu", "webgl"] }

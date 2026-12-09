@@ -114,6 +114,8 @@ async function boot() {
   const chkMusic = document.getElementById("chk-music");
   const rngSfx = document.getElementById("rng-sfx");
   const rngMusic = document.getElementById("rng-music");
+  const chkVortex = document.getElementById("chk-vortex");
+  const chkCompute = document.getElementById("chk-compute");
   const chkCornerFix = document.getElementById("chk-corner-fix");
   const chkAtomCollide = document.getElementById("chk-atom-collide");
 
@@ -186,8 +188,7 @@ async function boot() {
   window.addEventListener("keydown", unlockAudio, { once: true });
 
   const syncOrientLabel = () => {
-    const isHoriz = engine.orientation_name() === "horizontal";
-    orientLabel.textContent = isHoriz ? "Horizontal ↔" : "Vertical ↕";
+    orientLabel.textContent = engine.orientation_badge();
   };
   syncOrientLabel();
 
@@ -215,15 +216,21 @@ async function boot() {
     document.body.dataset.edition = mode;
     const needsOriginalPrompt = mode === "original" && !engine.has_original_assets();
     originalNotice.hidden = !needsOriginalPrompt;
+    const splitter = engine.splitter_mode();
+    const vortexTag = engine.is_vortex_enabled() ? " + Rapier2D Quantum Vortex" : "";
+    const computeTag =
+      mode === "modern" && engine.has_compute_particles() && chkCompute.checked
+        ? " + 2,048 GPU Compute Particles"
+        : "";
 
     if (mode === "classic") {
       assetStatus.textContent =
-        "Classic Mode — Freeware clean-room 1992 VGA pixel art, 11 kHz PCM & Chamber '92 FM chiptune.";
+        `Classic Mode (${splitter}) — Freeware clean-room 1992 VGA pixel art, 11 kHz PCM & Chamber '92 chiptune.`;
     } else if (mode === "modern") {
       assetStatus.textContent =
-        "Modern Mode — WebGPU 3D shaders, shockwaves, bug fixes & Neon Containment synthwave.";
+        `Modern Mode (${splitter}${vortexTag}${computeTag}) — WebGPU shaders & Neon Containment synthwave.`;
     } else if (engine.has_original_assets()) {
-      assetStatus.textContent = `Original Mode — ${engine.asset_summary()}`;
+      assetStatus.textContent = `Original Mode (${splitter}) — ${engine.asset_summary()}`;
     } else {
       assetStatus.textContent =
         "Original Mode — Awaiting JEZZBALL.EXE import (using clean-room fallback sprites).";
@@ -309,11 +316,60 @@ async function boot() {
       const mode = radio.value;
       engine.set_game_mode(mode);
       audio.setMode(mode);
+      if (mode !== "modern") {
+        const stdVar = document.querySelector('input[name="game-variant"][value="standard"]');
+        if (stdVar) stdVar.checked = true;
+        chkVortex.checked = false;
+      }
       syncPhysicsControlsForMode(mode);
+      syncOrientLabel();
       updateModeStatusBanner(mode);
       scoreRecordedForRun = false;
       syncPauseState();
     });
+  });
+
+  // Wire top-bar v0.0.4 splitter & Rapier2D Chaos variant switcher
+  document.querySelectorAll('input[name="game-variant"]').forEach((radio) => {
+    radio.addEventListener("change", () => {
+      if (!radio.checked) return;
+      unlockAudio();
+      const variant = radio.value;
+      if (variant === "chaos") {
+        const modRadio = document.querySelector('input[name="game-edition"][value="modern"]');
+        if (modRadio) modRadio.checked = true;
+        engine.set_game_mode("modern");
+        audio.setMode("modern");
+        engine.set_splitter_mode("standard");
+        engine.set_physics_override("rapier", true, true);
+        const rapierRadio = document.querySelector('input[name="physics-mode"][value="rapier"]');
+        if (rapierRadio) rapierRadio.checked = true;
+        chkVortex.checked = true;
+      } else {
+        engine.set_splitter_mode(variant);
+        if (engine.is_vortex_enabled() && engine.game_mode() === "modern") {
+          engine.set_physics_override("modern", true, true);
+          engine.set_vortex_enabled(false);
+          chkVortex.checked = false;
+          const modPhys = document.querySelector('input[name="physics-mode"][value="modern"]');
+          if (modPhys) modPhys.checked = true;
+        }
+      }
+      syncOrientLabel();
+      updateModeStatusBanner(engine.game_mode());
+      scoreRecordedForRun = false;
+      syncPauseState();
+    });
+  });
+
+  chkVortex.addEventListener("change", () => {
+    engine.set_vortex_enabled(chkVortex.checked);
+    updateModeStatusBanner(engine.game_mode());
+  });
+
+  chkCompute.addEventListener("change", () => {
+    engine.set_compute_particles_enabled(chkCompute.checked);
+    updateModeStatusBanner(engine.game_mode());
   });
 
   btnImportPrompt.addEventListener("click", () => {
@@ -536,6 +592,8 @@ async function boot() {
     const selected = document.querySelector('input[name="physics-mode"]:checked');
     const mode = selected ? selected.value : "classic";
     engine.set_physics_override(mode, chkCornerFix.checked, chkAtomCollide.checked);
+    chkVortex.checked = engine.is_vortex_enabled();
+    updateModeStatusBanner(engine.game_mode());
     scoreRecordedForRun = false;
     syncPauseState();
   };

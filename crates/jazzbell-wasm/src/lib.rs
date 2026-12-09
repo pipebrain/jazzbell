@@ -1,8 +1,5 @@
-//! WebAssembly + `wgpu` (WebGPU with automatic WebGL2 fallback) frontend for JazzBell v0.0.2.
-//! Supports three distinct presentation & physics modes:
-//! - `"classic"`: Freeware clean-room 1992 VGA/Win3.1 pixel-art & classic rules
-//! - `"modern"`: WebGPU procedural 3D shaders, shockwaves, bug fixes & continuous vector physics
-//! - `"original"`: Uses bitmaps & WAV audio extracted live from user-supplied `JEZZBALL.EXE`
+//! WebAssembly + `wgpu` (WebGPU + Compute Shader particles with WebGL2 fallback)
+//! frontend for JazzBell v0.0.4.
 
 pub mod atlas;
 
@@ -13,7 +10,7 @@ use bytemuck::{Pod, Zeroable};
 use jazzbell_extract::{BinaryFormat, DecodedBitmap, ExtractedWave, extract_from_bytes};
 #[cfg(target_arch = "wasm32")]
 use jazzbell_sim::Cell;
-use jazzbell_sim::{Chamber, Orientation, PhysicsMode, SimEvent};
+use jazzbell_sim::{Chamber, Orientation, PhysicsMode, SimEvent, SplitterMode};
 use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use wgpu::util::DeviceExt;
@@ -23,6 +20,8 @@ pub use jazzbell_sim as sim;
 
 #[cfg(target_arch = "wasm32")]
 const MAX_INSTANCES: usize = 4096;
+#[cfg(target_arch = "wasm32")]
+const COMPUTE_PARTICLE_COUNT: u32 = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisualEdition {
@@ -37,6 +36,22 @@ struct GpuInstance {
     rect: [f32; 4],
     color: [f32; 4],
     extra: [f32; 4],
+}
+
+#[cfg(target_arch = "wasm32")]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ComputeParams {
+    sim: [f32; 4],   // (dt, cols, rows, vortex_active)
+    burst: [f32; 4], // (burst_x, burst_y, time_seed, burst_power)
+}
+
+#[cfg(target_arch = "wasm32")]
+struct GpuComputeParticles {
+    pipeline: wgpu::ComputePipeline,
+    bind_group: wgpu::BindGroup,
+    params_buf: wgpu::Buffer,
+    instance_buf: wgpu::Buffer,
 }
 
 #[derive(Clone)]
@@ -64,6 +79,7 @@ struct GpuState {
     atlas_texture: wgpu::Texture,
     atlas_bind_group: wgpu::BindGroup,
     instance_buffer: wgpu::Buffer,
+    compute_particles: Option<GpuComputeParticles>,
     backend_label: String,
 }
 
@@ -78,6 +94,9 @@ pub struct JazzBellEngine {
     audio_events: Vec<String>,
     sparks: Vec<Spark>,
     aim_cell: Option<(usize, usize)>,
+    elapsed_time: f32,
+    pending_burst: [f32; 3], // (x, y, power)
+    compute_enabled: bool,
     imported_summary: String,
     #[cfg(target_arch = "wasm32")]
     gpu: GpuState,
@@ -107,6 +126,113 @@ fn upload_atlas_pixels(queue: &wgpu::Queue, texture: &wgpu::Texture, rgba: &[u8]
 }
 
 #[cfg(target_arch = "wasm32")]
+fn build_compute_particles(device: &wgpu::Device) -> GpuComputeParticles {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("jazzbell-compute-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("compute.wgsl").into()),
+    });
+
+    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("jazzbell-compute-params"),
+        contents: bytemuck::bytes_of(&ComputeParams::zeroed()),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+
+    // 2,048 ParticleState structs (32 bytes each)
+    let state_bytes = vec![0u8; (COMPUTE_PARTICLE_COUNT as usize) * 32];
+    let state_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("jazzbell-compute-states"),
+        contents: &state_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
+
+    // Zero-copy STORAGE | VERTEX GpuInstance buffer (48 bytes per particle)
+    let inst_zeros = vec![GpuInstance::zeroed(); COMPUTE_PARTICLE_COUNT as usize];
+    let instance_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("jazzbell-compute-instances"),
+        contents: bytemuck::cast_slice(&inst_zeros),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
+    });
+
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("jazzbell-compute-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("jazzbell-compute-bg"),
+        layout: &bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: state_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: instance_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("jazzbell-compute-layout"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("jazzbell-compute-pipeline"),
+        layout: Some(&layout),
+        module: &shader,
+        entry_point: Some("cs_main"),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    });
+
+    GpuComputeParticles {
+        pipeline,
+        bind_group,
+        params_buf,
+        instance_buf,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 async fn try_init_backend(
     canvas: web_sys::HtmlCanvasElement,
     backends: wgpu::Backends,
@@ -133,8 +259,9 @@ async fn try_init_backend(
         .map_err(|e| format!("request_adapter failed: {e}"))?;
 
     let info = adapter.get_info();
+    let is_webgpu = info.backend == wgpu::Backend::BrowserWebGpu && !use_downlevel_limits;
     let backend_label = match info.backend {
-        wgpu::Backend::BrowserWebGpu => "WebGPU".to_string(),
+        wgpu::Backend::BrowserWebGpu => "WebGPU + Compute".to_string(),
         wgpu::Backend::Gl => "WebGL2".to_string(),
         other => format!("{other:?}"),
     };
@@ -163,7 +290,6 @@ async fn try_init_backend(
     let format = config.format;
     surface.configure(&device, &config);
 
-    // Create nearest-neighbor sprite atlas texture for Classic (clean-room) & Original (JEZZBALL.EXE)
     let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("jazzbell-sprite-atlas"),
         size: wgpu::Extent3d {
@@ -296,6 +422,12 @@ async fn try_init_backend(
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
     });
 
+    let compute_particles = if is_webgpu {
+        Some(build_compute_particles(&device))
+    } else {
+        None
+    };
+
     Ok(GpuState {
         surface,
         device,
@@ -305,14 +437,13 @@ async fn try_init_backend(
         atlas_texture,
         atlas_bind_group,
         instance_buffer,
+        compute_particles,
         backend_label,
     })
 }
 
 #[wasm_bindgen]
 impl JazzBellEngine {
-    /// Initializes JazzBell v0.0.2 on an HTML `<canvas>` (defaulting to Modern mode,
-    /// with instant 1-click switching to freeware Classic or Bring-Your-Own Original).
     #[cfg(target_arch = "wasm32")]
     pub async fn create(canvas: web_sys::HtmlCanvasElement) -> Result<JazzBellEngine, JsValue> {
         console_error_panic_hook::set_once();
@@ -342,6 +473,9 @@ impl JazzBellEngine {
             audio_events: Vec::with_capacity(32),
             sparks: Vec::with_capacity(256),
             aim_cell: None,
+            elapsed_time: 0.0,
+            pending_burst: [0.0, 0.0, 0.0],
+            compute_enabled: true,
             imported_summary:
                 "Freeware clean-room & modern assets ready (drop JEZZBALL.EXE for Original mode)"
                     .into(),
@@ -364,8 +498,21 @@ impl JazzBellEngine {
         }
     }
 
-    /// Switches between `"classic"` (freeware clean-room 1992), `"modern"` (WebGPU overhaul + fixes),
-    /// and `"original"` (user-supplied `JEZZBALL.EXE` data).
+    pub fn has_compute_particles(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.gpu.compute_particles.is_some()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            false
+        }
+    }
+
+    pub fn set_compute_particles_enabled(&mut self, enabled: bool) {
+        self.compute_enabled = enabled;
+    }
+
     pub fn set_game_mode(&mut self, mode: &str) {
         let new_edition = match mode {
             "classic" => VisualEdition::Classic,
@@ -376,10 +523,14 @@ impl JazzBellEngine {
         self.edition = new_edition;
 
         let target_physics = match new_edition {
-            VisualEdition::Classic | VisualEdition::Original => PhysicsMode::Classic1992 {
-                corner_bounce_fix: false,
-                atom_collisions: false,
-            },
+            VisualEdition::Classic | VisualEdition::Original => {
+                self.chamber.splitter_mode = SplitterMode::Standard;
+                self.chamber.vortex_enabled = false;
+                PhysicsMode::Classic1992 {
+                    corner_bounce_fix: false,
+                    atom_collisions: false,
+                }
+            }
             VisualEdition::Modern => PhysicsMode::ModernArcade,
         };
 
@@ -395,6 +546,41 @@ impl JazzBellEngine {
             VisualEdition::Classic => "classic".to_string(),
             VisualEdition::Modern => "modern".to_string(),
             VisualEdition::Original => "original".to_string(),
+        }
+    }
+
+    /// Configures v0.0.4 splitter mode (`"standard"`, `"quad"`, or `"diagonal"`).
+    pub fn set_splitter_mode(&mut self, splitter: &str) {
+        self.chamber.splitter_mode = match splitter {
+            "quad" => SplitterMode::QuadCross,
+            "diagonal" => SplitterMode::DiagonalSlash,
+            _ => SplitterMode::Standard,
+        };
+    }
+
+    pub fn splitter_mode(&self) -> String {
+        match self.chamber.splitter_mode {
+            SplitterMode::Standard => "standard".to_string(),
+            SplitterMode::QuadCross => "quad".to_string(),
+            SplitterMode::DiagonalSlash => "diagonal".to_string(),
+        }
+    }
+
+    pub fn set_vortex_enabled(&mut self, enabled: bool) {
+        self.chamber.vortex_enabled = enabled;
+    }
+
+    pub fn is_vortex_enabled(&self) -> bool {
+        self.chamber.vortex_enabled
+    }
+
+    pub fn orientation_badge(&self) -> String {
+        match (self.chamber.splitter_mode, self.chamber.orientation) {
+            (SplitterMode::Standard, Orientation::Horizontal) => "Horizontal ↔".to_string(),
+            (SplitterMode::Standard, Orientation::Vertical) => "Vertical ↕".to_string(),
+            (SplitterMode::QuadCross, _) => "Quad-Cross ✚".to_string(),
+            (SplitterMode::DiagonalSlash, Orientation::Vertical) => "Slash ╱".to_string(),
+            (SplitterMode::DiagonalSlash, Orientation::Horizontal) => "Backslash ╲".to_string(),
         }
     }
 
@@ -422,7 +608,7 @@ impl JazzBellEngine {
 
     pub fn toggle_orientation(&mut self) -> String {
         self.chamber.orientation = self.chamber.orientation.toggle();
-        self.orientation_name()
+        self.orientation_badge()
     }
 
     pub fn set_orientation_horizontal(&mut self, horizontal: bool) {
@@ -440,9 +626,12 @@ impl JazzBellEngine {
         }
     }
 
-    /// Fine-grained physics override inside Settings dialog.
     pub fn set_physics_override(&mut self, mode: &str, corner_fix: bool, atom_collisions: bool) {
         self.chamber.physics_mode = match mode {
+            "rapier" => {
+                self.chamber.vortex_enabled = true;
+                PhysicsMode::RapierChaos
+            }
             "modern" => PhysicsMode::ModernArcade,
             _ => PhysicsMode::Classic1992 {
                 corner_bounce_fix: corner_fix,
@@ -491,8 +680,6 @@ impl JazzBellEngine {
         self.sparks.clear();
     }
 
-    /// Parses a user-dropped `JEZZBALL.EXE`, `WEP4UTIL.DLL`, or `.WAV` file in WebAssembly,
-    /// packs extracted bitmaps into the GPU `Original` mode sprite atlas, and exposes WAV audio.
     pub fn import_asset_bytes(&mut self, filename: &str, bytes: &[u8]) -> Result<String, JsValue> {
         let bundle = extract_from_bytes(bytes)
             .map_err(|e| JsValue::from_str(&format!("{filename}: {e}")))?;
@@ -581,7 +768,6 @@ impl JazzBellEngine {
             .map_or_else(Vec::new, |w| w.wav_bytes.clone())
     }
 
-    /// Returns newline-separated `"kind|pan_nx|param"` audio cues generated during the last tick.
     pub fn drain_audio_events(&mut self) -> String {
         if self.audio_events.is_empty() {
             return String::new();
@@ -641,14 +827,20 @@ impl JazzBellEngine {
     }
 
     pub fn tick_and_render(&mut self, dt_sec: f32) {
+        self.pending_burst[2] *= 0.82;
+        if self.pending_burst[2] < 0.05 {
+            self.pending_burst[2] = 0.0;
+        }
+
         if !self.chamber.paused {
+            self.elapsed_time += dt_sec.clamp(0.0, 0.05);
             let events = self.chamber.step(dt_sec);
             self.process_events(&events);
             self.step_sparks(dt_sec);
         }
 
         #[cfg(target_arch = "wasm32")]
-        self.render_frame();
+        self.render_frame(if self.chamber.paused { 0.0 } else { dt_sec });
     }
 
     fn push_audio(&mut self, cue: &str, nx: f32, param: f32) {
@@ -667,6 +859,7 @@ impl JazzBellEngine {
                     if self.edition == VisualEdition::Modern {
                         self.spawn_burst(x, y, 5, [0.25, 0.94, 1.0, 0.9], 4.5);
                         self.spawn_ring(x, y, [0.25, 0.94, 1.0, 0.55]);
+                        self.pending_burst = [x, y, 0.65];
                     }
                 }
                 SimEvent::WallStarted { col, row, .. } => {
@@ -675,6 +868,7 @@ impl JazzBellEngine {
                     self.push_audio("wall_start", cx / cols_f, 1.0);
                     if self.edition == VisualEdition::Modern {
                         self.spawn_burst(cx, cy, 10, [1.0, 0.75, 0.1, 0.95], 6.0);
+                        self.pending_burst = [cx, cy, 1.0];
                     }
                 }
                 SimEvent::WallAnchored { cells_sealed } => {
@@ -690,6 +884,7 @@ impl JazzBellEngine {
                     self.spawn_burst(x, y, count, [1.0, 0.22, 0.34, 1.0], 11.0);
                     if self.edition == VisualEdition::Modern {
                         self.spawn_ring(x, y, [1.0, 0.22, 0.34, 0.9]);
+                        self.pending_burst = [x, y, 1.85];
                     }
                 }
                 SimEvent::AreaCaptured {
@@ -710,6 +905,7 @@ impl JazzBellEngine {
                     let cx = self.chamber.cols as f32 * 0.5;
                     let cy = self.chamber.rows as f32 * 0.5;
                     self.spawn_ring(cx, cy, [1.0, 0.25, 0.15, 0.95]);
+                    self.pending_burst = [cx, cy, 1.6];
                 }
                 SimEvent::GameOver => {
                     self.push_audio("game_over", 0.5, 1.0);
@@ -766,7 +962,7 @@ impl JazzBellEngine {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn render_frame(&mut self) {
+    fn render_frame(&mut self, dt_sec: f32) {
         let frame = match self.gpu.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex) => tex,
             wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
@@ -787,14 +983,49 @@ impl JazzBellEngine {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let instances = self.build_instances();
-        let count = instances.len().min(MAX_INSTANCES);
-        if count > 0 {
+        let (tile_instances, fg_instances) = self.build_layered_instances();
+        let total_cpu = (tile_instances.len() + fg_instances.len()).min(MAX_INSTANCES);
+        let tile_count = tile_instances.len().min(MAX_INSTANCES);
+        let fg_count = total_cpu.saturating_sub(tile_count);
+
+        let mut combined = Vec::with_capacity(total_cpu);
+        combined.extend_from_slice(&tile_instances[..tile_count]);
+        combined.extend_from_slice(&fg_instances[..fg_count]);
+
+        if !combined.is_empty() {
             self.gpu.queue.write_buffer(
                 &self.gpu.instance_buffer,
                 0,
-                bytemuck::cast_slice(&instances[..count]),
+                bytemuck::cast_slice(&combined),
             );
+        }
+
+        let run_compute = self.edition == VisualEdition::Modern
+            && self.compute_enabled
+            && self.gpu.compute_particles.is_some();
+
+        if run_compute && let Some(ref comp) = self.gpu.compute_particles {
+            let params = ComputeParams {
+                sim: [
+                    dt_sec.clamp(0.0, 0.05),
+                    self.chamber.cols as f32,
+                    self.chamber.rows as f32,
+                    if self.chamber.vortex_enabled {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ],
+                burst: [
+                    self.pending_burst[0],
+                    self.pending_burst[1],
+                    self.elapsed_time,
+                    self.pending_burst[2],
+                ],
+            };
+            self.gpu
+                .queue
+                .write_buffer(&comp.params_buf, 0, bytemuck::bytes_of(&params));
         }
 
         let mut encoder = self
@@ -803,6 +1034,17 @@ impl JazzBellEngine {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("jazzbell-encoder"),
             });
+
+        // 1. WebGPU Compute Pass (simulates 2,048 GPU particles into zero-copy vertex buffer)
+        if run_compute && let Some(ref comp) = self.gpu.compute_particles {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("jazzbell-particle-compute"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&comp.pipeline);
+            cpass.set_bind_group(0, &comp.bind_group, &[]);
+            cpass.dispatch_workgroups(COMPUTE_PARTICLE_COUNT.div_ceil(64), 1, 1);
+        }
 
         let clear_color = match self.edition {
             VisualEdition::Modern => wgpu::Color {
@@ -819,6 +1061,7 @@ impl JazzBellEngine {
             },
         };
 
+        // 2. Render Pass: Layer 1 (grid tiles) -> Layer 2 (2,048 GPU compute particles) -> Layer 3 (vortex, beams, atoms, sparks)
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("jazzbell-pass"),
@@ -839,8 +1082,21 @@ impl JazzBellEngine {
 
             pass.set_pipeline(&self.gpu.pipeline);
             pass.set_bind_group(0, &self.gpu.atlas_bind_group, &[]);
-            pass.set_vertex_buffer(0, self.gpu.instance_buffer.slice(..));
-            pass.draw(0..6, 0..(count as u32));
+
+            if tile_count > 0 {
+                pass.set_vertex_buffer(0, self.gpu.instance_buffer.slice(..));
+                pass.draw(0..6, 0..(tile_count as u32));
+            }
+
+            if run_compute && let Some(ref comp) = self.gpu.compute_particles {
+                pass.set_vertex_buffer(0, comp.instance_buf.slice(..));
+                pass.draw(0..6, 0..COMPUTE_PARTICLE_COUNT);
+            }
+
+            if fg_count > 0 {
+                pass.set_vertex_buffer(0, self.gpu.instance_buffer.slice(..));
+                pass.draw(0..6, (tile_count as u32)..(total_cpu as u32));
+            }
         }
 
         self.gpu.queue.submit(std::iter::once(encoder.finish()));
@@ -848,7 +1104,7 @@ impl JazzBellEngine {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn build_instances(&self) -> Vec<GpuInstance> {
+    fn build_layered_instances(&self) -> (Vec<GpuInstance>, Vec<GpuInstance>) {
         let cols = self.chamber.cols as f32;
         let rows = self.chamber.rows as f32;
         let cw = 2.0 / cols;
@@ -858,7 +1114,9 @@ impl JazzBellEngine {
             [-1.0 + gx * cw, 1.0 - gy * ch, gw * cw, gh * ch]
         };
 
-        let mut out = Vec::with_capacity(self.chamber.cols * self.chamber.rows + 160);
+        let mut tiles = Vec::with_capacity(self.chamber.cols * self.chamber.rows);
+        let mut fg = Vec::with_capacity(200);
+
         let tile_row_base = match self.edition {
             VisualEdition::Classic => 0usize,
             VisualEdition::Original => 2usize,
@@ -875,7 +1133,7 @@ impl JazzBellEngine {
                             Cell::Captured => 1.0,
                             Cell::Wall => 2.0,
                         };
-                        out.push(GpuInstance {
+                        tiles.push(GpuInstance {
                             rect: to_ndc(c as f32, r as f32, 1.0, 1.0),
                             color: [1.0, 1.0, 1.0, 1.0],
                             extra: [kind, 0.0, 0.0, 0.0],
@@ -888,7 +1146,7 @@ impl JazzBellEngine {
                             Cell::Wall => 2,
                         };
                         let (u0, v0) = SpriteAtlas::tile_uv(tile_col, tile_row_base);
-                        out.push(GpuInstance {
+                        tiles.push(GpuInstance {
                             rect: to_ndc(c as f32, r as f32, 1.0, 1.0),
                             color: [1.0, 1.0, 1.0, 1.0],
                             extra: [10.0, 0.0, u0, v0],
@@ -898,86 +1156,91 @@ impl JazzBellEngine {
             }
         }
 
-        // 2. Aiming reticle / laser guide
+        // 2. Quantum Vortex Anomaly (when enabled)
+        if self.chamber.vortex_enabled {
+            let vr = 3.4;
+            fg.push(GpuInstance {
+                rect: to_ndc(cols * 0.5 - vr, rows * 0.5 - vr, vr * 2.0, vr * 2.0),
+                color: [1.0, 1.0, 1.0, 1.0],
+                extra: [7.0, self.elapsed_time, 0.0, 0.0],
+            });
+        }
+
+        // 3. Aiming reticle / multi-mode laser guides
         if self.chamber.rays.is_empty()
             && !self.chamber.level_cleared
             && !self.chamber.game_over
             && let Some((ac, ar)) = self.aim_cell
             && self.chamber.cell(ac, ar) == Cell::Active
         {
-            match self.edition {
-                VisualEdition::Modern => {
-                    match self.chamber.orientation {
-                        Orientation::Horizontal => {
-                            out.push(GpuInstance {
-                                rect: to_ndc(0.0, ar as f32 + 0.36, cols, 0.28),
-                                color: [0.0, 0.94, 1.0, 0.22],
-                                extra: [3.0, 0.0, 0.0, 0.0],
-                            });
-                        }
-                        Orientation::Vertical => {
-                            out.push(GpuInstance {
-                                rect: to_ndc(ac as f32 + 0.36, 0.0, 0.28, rows),
-                                color: [0.0, 0.94, 1.0, 0.22],
-                                extra: [3.0, 0.0, 0.0, 0.0],
-                            });
-                        }
+            match self.chamber.splitter_mode {
+                SplitterMode::Standard => match self.chamber.orientation {
+                    Orientation::Horizontal => {
+                        fg.push(GpuInstance {
+                            rect: to_ndc(0.0, ar as f32 + 0.38, cols, 0.24),
+                            color: [0.0, 0.94, 1.0, 0.24],
+                            extra: [3.0, 0.0, 0.0, 0.0],
+                        });
                     }
-                    out.push(GpuInstance {
-                        rect: to_ndc(ac as f32 + 0.15, ar as f32 + 0.15, 0.7, 0.7),
-                        color: [1.0, 0.76, 0.05, 0.85],
-                        extra: [5.0, 0.0, 0.0, 0.0],
+                    Orientation::Vertical => {
+                        fg.push(GpuInstance {
+                            rect: to_ndc(ac as f32 + 0.38, 0.0, 0.24, rows),
+                            color: [0.0, 0.94, 1.0, 0.24],
+                            extra: [3.0, 0.0, 0.0, 0.0],
+                        });
+                    }
+                },
+                SplitterMode::QuadCross => {
+                    fg.push(GpuInstance {
+                        rect: to_ndc(0.0, ar as f32 + 0.38, cols, 0.24),
+                        color: [0.0, 0.94, 1.0, 0.22],
+                        extra: [3.0, 0.0, 0.0, 0.0],
+                    });
+                    fg.push(GpuInstance {
+                        rect: to_ndc(ac as f32 + 0.38, 0.0, 0.24, rows),
+                        color: [1.0, 0.72, 0.12, 0.22],
+                        extra: [3.0, 0.0, 0.0, 0.0],
                     });
                 }
-                VisualEdition::Classic | VisualEdition::Original => {
-                    // Subtle 1992 Red/Blue directional guide + crisp pixel crosshair
-                    match self.chamber.orientation {
-                        Orientation::Horizontal => {
-                            out.push(GpuInstance {
-                                rect: to_ndc(0.0, ar as f32 + 0.42, ac as f32 + 0.5, 0.16),
-                                color: [0.95, 0.15, 0.22, 0.28],
-                                extra: [3.0, 0.0, 0.0, 0.0],
+                SplitterMode::DiagonalSlash => {
+                    let dirs = if self.chamber.orientation == Orientation::Vertical {
+                        [(1isize, -1isize), (-1, 1)]
+                    } else {
+                        [(-1isize, -1isize), (1, 1)]
+                    };
+                    for (dx, dy) in dirs {
+                        let mut cx = ac as isize;
+                        let mut cy = ar as isize;
+                        while !self.chamber.is_solid(cx, cy) {
+                            fg.push(GpuInstance {
+                                rect: to_ndc(cx as f32 + 0.25, cy as f32 + 0.25, 0.5, 0.5),
+                                color: [0.25, 0.95, 1.0, 0.26],
+                                extra: [5.0, 0.0, 0.0, 0.0],
                             });
-                            out.push(GpuInstance {
-                                rect: to_ndc(
-                                    ac as f32 + 0.5,
-                                    ar as f32 + 0.42,
-                                    cols - (ac as f32 + 0.5),
-                                    0.16,
-                                ),
-                                color: [0.20, 0.45, 1.0, 0.28],
-                                extra: [3.0, 0.0, 0.0, 0.0],
-                            });
-                        }
-                        Orientation::Vertical => {
-                            out.push(GpuInstance {
-                                rect: to_ndc(ac as f32 + 0.42, 0.0, 0.16, ar as f32 + 0.5),
-                                color: [0.95, 0.15, 0.22, 0.28],
-                                extra: [3.0, 0.0, 0.0, 0.0],
-                            });
-                            out.push(GpuInstance {
-                                rect: to_ndc(
-                                    ac as f32 + 0.42,
-                                    ar as f32 + 0.5,
-                                    0.16,
-                                    rows - (ar as f32 + 0.5),
-                                ),
-                                color: [0.20, 0.45, 1.0, 0.28],
-                                extra: [3.0, 0.0, 0.0, 0.0],
-                            });
+                            cx += dx;
+                            cy += dy;
                         }
                     }
-                    let (u0, v0) = SpriteAtlas::tile_uv(5, 0);
-                    out.push(GpuInstance {
-                        rect: to_ndc(ac as f32, ar as f32, 1.0, 1.0),
-                        color: [1.0, 1.0, 1.0, 1.0],
-                        extra: [10.0, 0.0, u0, v0],
-                    });
                 }
+            }
+
+            if self.edition == VisualEdition::Modern {
+                fg.push(GpuInstance {
+                    rect: to_ndc(ac as f32 + 0.15, ar as f32 + 0.15, 0.7, 0.7),
+                    color: [1.0, 0.76, 0.05, 0.85],
+                    extra: [5.0, 0.0, 0.0, 0.0],
+                });
+            } else {
+                let (u0, v0) = SpriteAtlas::tile_uv(5, 0);
+                fg.push(GpuInstance {
+                    rect: to_ndc(ac as f32, ar as f32, 1.0, 1.0),
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    extra: [10.0, 0.0, u0, v0],
+                });
             }
         }
 
-        // 3. Active growing wall-splitter rays
+        // 4. Active growing wall-splitter rays
         for ray in &self.chamber.rays {
             for (rc, rr) in ray.occupied_cells(self.chamber.cols, self.chamber.rows) {
                 match self.edition {
@@ -987,22 +1250,21 @@ impl JazzBellEngine {
                         } else {
                             [1.0, 0.72, 0.12, 0.96]
                         };
-                        out.push(GpuInstance {
+                        fg.push(GpuInstance {
                             rect: to_ndc(rc as f32 - 0.18, rr as f32 - 0.18, 1.36, 1.36),
                             color: [beam_color[0], beam_color[1], beam_color[2], 0.24],
                             extra: [5.0, 0.0, 0.0, 0.0],
                         });
-                        out.push(GpuInstance {
+                        fg.push(GpuInstance {
                             rect: to_ndc(rc as f32 + 0.08, rr as f32 + 0.08, 0.84, 0.84),
                             color: beam_color,
                             extra: [3.0, 0.0, 0.0, 0.0],
                         });
                     }
                     VisualEdition::Classic | VisualEdition::Original => {
-                        // Authentic 1992 Red (side 0) & Blue (side 1) pixel builder tiles!
                         let tile_col = if ray.side == 0 { 3 } else { 4 };
                         let (u0, v0) = SpriteAtlas::tile_uv(tile_col, tile_row_base);
-                        out.push(GpuInstance {
+                        fg.push(GpuInstance {
                             rect: to_ndc(rc as f32, rr as f32, 1.0, 1.0),
                             color: [1.0, 1.0, 1.0, 1.0],
                             extra: [10.0, 0.0, u0, v0],
@@ -1012,7 +1274,7 @@ impl JazzBellEngine {
             }
         }
 
-        // 4. Bouncing Jezz-Atoms
+        // 5. Bouncing Jezz-Atoms (with mass-class stripe tinting in Modern/RapierChaos)
         let aspect_y =
             (self.gpu.config.width as f32 / cols) / (self.gpu.config.height.max(1) as f32 / rows);
         for atom in &self.chamber.atoms {
@@ -1021,24 +1283,30 @@ impl JazzBellEngine {
 
             match self.edition {
                 VisualEdition::Modern => {
-                    out.push(GpuInstance {
+                    let stripe_tint = if atom.mass_scale > 1.5 {
+                        [1.0, 0.42, 0.06, 1.0] // Heavy Juggernaut: blazing amber-orange stripes
+                    } else if atom.mass_scale < 0.8 {
+                        [0.08, 0.78, 1.0, 1.0] // Nimble Scout: electric cyan stripes
+                    } else {
+                        [0.92, 0.04, 0.18, 1.0] // Standard: classic crimson stripes
+                    };
+                    fg.push(GpuInstance {
                         rect: to_ndc(atom.x - rx + 0.08, atom.y - ry + 0.10, rx * 2.0, ry * 2.0),
                         color: [0.01, 0.02, 0.05, 0.6],
                         extra: [5.0, 0.0, 0.0, 0.0],
                     });
-                    out.push(GpuInstance {
+                    fg.push(GpuInstance {
                         rect: to_ndc(atom.x - rx, atom.y - ry, rx * 2.0, ry * 2.0),
-                        color: [1.0, 1.0, 1.0, 1.0],
+                        color: stripe_tint,
                         extra: [4.0, atom.phase, 0.0, 0.0],
                     });
                 }
                 VisualEdition::Classic | VisualEdition::Original => {
-                    // Quantize rotation into 8 crisp pixel-art sprite frames
                     let norm_phase =
                         atom.phase.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
                     let frame = ((norm_phase * 8.0).floor() as usize) & 7;
                     let (u0, v0) = SpriteAtlas::tile_uv(frame, tile_row_base + 1);
-                    out.push(GpuInstance {
+                    fg.push(GpuInstance {
                         rect: to_ndc(atom.x - rx, atom.y - ry, rx * 2.0, ry * 2.0),
                         color: [1.0, 1.0, 1.0, 1.0],
                         extra: [10.0, 0.0, u0, v0],
@@ -1047,19 +1315,19 @@ impl JazzBellEngine {
             }
         }
 
-        // 5. Kinetic sparks & expanding shockwave rings
+        // 6. Kinetic sparks & shockwave rings
         for s in &self.sparks {
             let t = (s.life / s.max_life).clamp(0.0, 1.0);
             if s.is_ring {
                 let r = 0.25 + (1.0 - t) * 1.45;
-                out.push(GpuInstance {
+                fg.push(GpuInstance {
                     rect: to_ndc(s.x - r, s.y - r, r * 2.0, r * 2.0),
                     color: [s.color[0], s.color[1], s.color[2], s.color[3] * t],
                     extra: [6.0, 0.0, 0.0, 0.0],
                 });
             } else {
                 let r = 0.24 * t + 0.06;
-                out.push(GpuInstance {
+                fg.push(GpuInstance {
                     rect: to_ndc(s.x - r, s.y - r, r * 2.0, r * 2.0),
                     color: [s.color[0], s.color[1], s.color[2], s.color[3] * t],
                     extra: [5.0, 0.0, 0.0, 0.0],
@@ -1067,6 +1335,6 @@ impl JazzBellEngine {
             }
         }
 
-        out
+        (tiles, fg)
     }
 }

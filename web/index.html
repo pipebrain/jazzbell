@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#0B132B">
-  <meta name="description" content="JazzBell v0.0.3 — Rust + WebGPU + WebAssembly engine featuring freeware clean-room Classic 1992, Modern overhaul, and Bring-Your-Own Original JezzBall modes.">
-  <title>JazzBell v0.0.3</title>
+  <meta name="description" content="JazzBell v0.0.4 — Rust + WebGPU + WebAssembly engine with Classic 1992, Modern WebGPU Compute shaders, Rapier2D rigid-body Chaos, and Original JEZZBALL.EXE modes.">
+  <title>JazzBell v0.0.4</title>
 
   <!-- Desktop & Vector Favicons -->
   <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
@@ -32,7 +32,7 @@
 
   <!-- OpenGraph / Social Card -->
   <meta property="og:type" content="website">
-  <meta property="og:title" content="JazzBell v0.0.3">
+  <meta property="og:title" content="JazzBell v0.0.4">
   <meta property="og:description" content="Play Classic (freeware clean-room 1992), Modern (WebGPU shaders & physics fixes), or Original (your JEZZBALL.EXE) in any browser.">
   <meta property="og:image" content="icons/og-card.png">
   <meta name="twitter:card" content="summary_large_image">
@@ -52,7 +52,7 @@
       <div class="brand-text">
         <div class="title-row">
           <h1>JazzBell</h1>
-          <span id="version-badge" class="ver-pill">v0.0.3</span>
+          <span id="version-badge" class="ver-pill">v0.0.4</span>
         </div>
         <span id="gpu-badge" class="badge">Initializing GPU…</span>
       </div>
@@ -71,6 +71,26 @@
       <label class="mode-pill">
         <input type="radio" name="game-edition" value="original">
         <span>Original</span>
+      </label>
+    </fieldset>
+
+    <fieldset class="mode-switcher" aria-label="Splitter variant">
+      <legend class="sr-only">Select splitter or chaos variant</legend>
+      <label class="mode-pill">
+        <input type="radio" name="game-variant" value="standard" checked>
+        <span>2-Way</span>
+      </label>
+      <label class="mode-pill">
+        <input type="radio" name="game-variant" value="quad">
+        <span>Quad ✚</span>
+      </label>
+      <label class="mode-pill">
+        <input type="radio" name="game-variant" value="diagonal">
+        <span>45° ╱</span>
+      </label>
+      <label class="mode-pill">
+        <input type="radio" name="game-variant" value="chaos">
+        <span>Chaos</span>
       </label>
     </fieldset>
 
@@ -243,7 +263,7 @@
       </section>
 
       <section class="dialog-section" aria-labelledby="physics-heading">
-        <h3 id="physics-heading">Physics &amp; Bug-Fix Overrides</h3>
+        <h3 id="physics-heading">Physics Engines, Splitters &amp; WebGPU Compute</h3>
         <fieldset class="choice-group">
           <legend>Active Physics Backend</legend>
           <label class="choice-card">
@@ -260,9 +280,24 @@
               <small>Default for Modern mode (arbitrary angles &amp; atom-to-atom collisions).</small>
             </span>
           </label>
+          <label class="choice-card">
+            <input type="radio" name="physics-mode" value="rapier">
+            <span>
+              <strong>Rapier2D Rigid-Body Chaos (Variable Mass + Vortex)</strong>
+              <small>Heavy Juggernaut, Standard &amp; Nimble Scout rigid bodies curving around a Quantum Vortex.</small>
+            </span>
+          </label>
         </fieldset>
 
         <div class="toggles">
+          <label class="toggle-row" for="chk-vortex">
+            <input type="checkbox" id="chk-vortex" class="visually-hidden-fallback">
+            <span>Enable central Quantum Vortex swirl field (Rapier2D)</span>
+          </label>
+          <label class="toggle-row" for="chk-compute">
+            <input type="checkbox" id="chk-compute" class="visually-hidden-fallback" checked>
+            <span>Enable 2,048 WebGPU compute-shader plasma particles (Modern)</span>
+          </label>
           <label class="toggle-row" for="chk-corner-fix">
             <input type="checkbox" id="chk-corner-fix" class="visually-hidden-fallback" checked>
             <span>Fix 1992 simultaneous X+Y corner-skimming reflection bug</span>

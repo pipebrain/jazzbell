@@ -1,5 +1,4 @@
-// Instanced 2.5D Modern + Nearest-Neighbor Pixel-Art Atlas WGSL shader for JazzBell v0.0.2.
-// Compatible with both WebGPU and WebGL2 via wgpu.
+// Instanced 2.5D Modern + Vortex + Nearest-Neighbor Pixel-Art Atlas WGSL shader for JazzBell v0.0.4.
 
 @group(0) @binding(0) var atlas_tex: texture_2d<f32>;
 @group(0) @binding(1) var atlas_sampler: sampler;
@@ -41,7 +40,6 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    // Sample sprite atlas in uniform control flow (8 cols x 4 rows => tile UV span 0.125 x 0.25)
     let atlas_uv = vec2<f32>(in.extra.z + in.uv.x * 0.125, in.extra.w + in.uv.y * 0.25);
     let atlas_sample = textureSample(atlas_tex, atlas_sampler, atlas_uv);
 
@@ -62,7 +60,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(mix(base, grid_line, border * 0.65), 1.0);
     }
 
-    // 1: Modern captured chamber cell (dark obsidian-teal diagonal scanline)
+    // 1: Modern captured chamber cell
     if (kind == 1) {
         let diag = abs(fract((in.uv.x + in.uv.y) * 2.0) - 0.5);
         let stripe = smoothstep(0.35, 0.48, diag);
@@ -71,7 +69,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(mix(c0, c1, stripe), 1.0);
     }
 
-    // 2: Modern anchored solid wall block (beveled metallic cyan)
+    // 2: Modern anchored solid wall block
     if (kind == 2) {
         let bevel_tl = (1.0 - in.uv.x) * 0.35 + (1.0 - in.uv.y) * 0.35;
         let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
@@ -91,7 +89,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(neon, in.color.a);
     }
 
-    // 4: Modern procedural 3D rotating Red & White Striped Jezz-Atom
+    // 4: Modern procedural 3D rotating Striped Jezz-Atom (tinted by mass class via in.color.rgb)
     if (kind == 4) {
         let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
         let r2 = dot(p, p);
@@ -107,9 +105,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let wave = sin(tilted_y * 7.4 + phase);
         let band = smoothstep(-0.08, 0.08, wave);
 
-        let crimson = vec3<f32>(0.92, 0.04, 0.18);
+        let stripe_col = in.color.rgb;
         let pearl = vec3<f32>(0.95, 0.97, 1.0);
-        let albedo = mix(pearl, crimson, band);
+        let albedo = mix(pearl, stripe_col, band);
 
         let light_dir = normalize(vec3<f32>(-0.48, 0.55, 0.68));
         let ndotl = max(0.0, dot(normal, light_dir));
@@ -135,7 +133,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(in.color.rgb, in.color.a * ring);
     }
 
-    // 5: Soft radial neon spark / aim guide
+    // 7: Swirling Quantum Vortex Anomaly (Chaos mode)
+    if (kind == 7) {
+        let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
+        let dist = length(p);
+        if (dist > 1.0) {
+            discard;
+        }
+        let ang = atan2(p.y, p.x);
+        let arms = 0.5 + 0.5 * sin(ang * 3.0 + dist * 10.5 - phase * 4.2);
+        let core = pow(max(0.0, 1.0 - dist), 1.7);
+        let col = mix(vec3<f32>(0.42, 0.15, 0.98), vec3<f32>(0.05, 0.95, 1.0), arms);
+        return vec4<f32>(col, core * (0.28 + 0.36 * arms));
+    }
+
+    // 5: Soft radial neon spark / aim guide / GPU compute particle
     let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
     let dist = length(p);
     let falloff = pow(max(0.0, 1.0 - dist), 1.8);

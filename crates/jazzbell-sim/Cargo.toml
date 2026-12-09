@@ -7,3 +7,4 @@ repository.workspace = true
 description = "Deterministic Jezz-chamber simulation and pluggable Classic1992 / ModernArcade physics engines"
 
 [dependencies]
+rapier2d.workspace = true

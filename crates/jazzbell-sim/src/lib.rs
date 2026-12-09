@@ -1,9 +1,12 @@
-//! Core JazzBell chamber logic and pluggable physics modes.
-//!
-//! Coordinates live in cell units `(0.0..cols as f32, 0.0..rows as f32)` where
-//! original 1992 JezzBall uses a `28 x 20` interior playfield.
+//! Core JazzBell chamber logic, expanded splitter game modes, and pluggable physics engines
+//! (`Classic1992`, `ModernArcade`, and `RapierChaos` powered by `rapier2d`).
 
 use std::collections::VecDeque;
+
+use rapier2d::dynamics::{CoefficientCombineRule, RigidBodyBuilder, RigidBodyHandle};
+use rapier2d::geometry::{ColliderBuilder, ColliderHandle};
+use rapier2d::math::Vector;
+use rapier2d::pipeline::PhysicsWorld;
 
 pub const DEFAULT_COLS: usize = 28;
 pub const DEFAULT_ROWS: usize = 20;
@@ -31,12 +34,28 @@ impl Orientation {
     }
 }
 
+/// Expanded wall-builder rulesets introduced in v0.0.4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SplitterMode {
+    /// Classic 2-way orthogonal (`↔` Horizontal or `↕` Vertical).
+    #[default]
+    Standard,
+    /// 4-way simultaneous cross splitter (`✚`: Left + Right + Up + Down).
+    QuadCross,
+    /// 45-degree diagonal mitered splitter (`╱` NE/SW or `╲` NW/SE, toggled with rotate).
+    DiagonalSlash,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RayDir {
     Left,
     Right,
     Up,
     Down,
+    UpRight,
+    DownLeft,
+    UpLeft,
+    DownRight,
 }
 
 impl RayDir {
@@ -46,7 +65,18 @@ impl RayDir {
             Self::Right => (1, 0),
             Self::Up => (0, -1),
             Self::Down => (0, 1),
+            Self::UpRight => (1, -1),
+            Self::DownLeft => (-1, 1),
+            Self::UpLeft => (-1, -1),
+            Self::DownRight => (1, 1),
         }
+    }
+
+    pub fn is_diagonal(self) -> bool {
+        matches!(
+            self,
+            Self::UpRight | Self::DownLeft | Self::UpLeft | Self::DownRight
+        )
     }
 }
 
@@ -57,24 +87,33 @@ pub struct WallRay {
     pub dir: RayDir,
     /// `0` for primary ray (Red in 1992 Classic), `1` for opposite ray (Blue in 1992 Classic).
     pub side: u8,
-    /// Continuous progress in cells from `(origin_col, origin_row)` inclusive (`>= 0.25`).
+    /// Continuous progress in steps from `(origin_col, origin_row)` inclusive (`>= 0.25`).
     pub extent_cells: f32,
 }
 
 impl WallRay {
-    /// Returns the list of discrete grid cells currently occupied by this growing ray.
+    /// Returns all discrete grid cells currently occupied by this growing ray
+    /// (including diagonal miter shoulders so 45-degree walls never leak diagonally).
     pub fn occupied_cells(&self, cols: usize, rows: usize) -> Vec<(usize, usize)> {
         let steps = self.extent_cells.floor().max(0.0) as usize;
         let (dx, dy) = self.dir.step();
-        let mut cells = Vec::with_capacity(steps + 1);
+        let diag = self.dir.is_diagonal();
+        let mut cells = Vec::with_capacity((steps + 1) * if diag { 2 } else { 1 });
+
         for i in 0..=steps {
             let cx = self.origin_col as isize + dx * i as isize;
             let cy = self.origin_row as isize + dy * i as isize;
-            if cx >= 0 && cy >= 0 && (cx as usize) < cols && (cy as usize) < rows {
-                cells.push((cx as usize, cy as usize));
-            } else {
+            if cx < 0 || cy < 0 || (cx as usize) >= cols || (cy as usize) >= rows {
                 break;
             }
+            if diag && i > 0 {
+                // Seal horizontal shoulder miter `(cx, prev_cy)` so diagonal bulkheads are airtight
+                let prev_cy = cy - dy;
+                if prev_cy >= 0 && (prev_cy as usize) < rows {
+                    cells.push((cx as usize, prev_cy as usize));
+                }
+            }
+            cells.push((cx as usize, cy as usize));
         }
         cells
     }
@@ -87,6 +126,7 @@ pub struct Atom {
     pub vx: f32,
     pub vy: f32,
     pub radius: f32,
+    pub mass_scale: f32,
     pub phase: f32,
 }
 
@@ -97,8 +137,10 @@ pub enum PhysicsMode {
         corner_bounce_fix: bool,
         atom_collisions: bool,
     },
-    /// Modern continuous vector reflections with elastic atom-to-atom momentum transfer.
+    /// Modern continuous vector reflections with elastic equal-mass momentum transfer.
     ModernArcade,
+    /// `rapier2d` rigid-body chaos with variable-mass atoms and an active central quantum vortex.
+    RapierChaos,
 }
 
 impl Default for PhysicsMode {
@@ -143,6 +185,13 @@ pub enum SimEvent {
     GameOver,
 }
 
+struct RapierState {
+    world: PhysicsWorld,
+    atom_bodies: Vec<RigidBodyHandle>,
+    wall_colliders: Vec<ColliderHandle>,
+    wall_body: RigidBodyHandle,
+}
+
 pub struct Chamber {
     pub cols: usize,
     pub rows: usize,
@@ -150,7 +199,9 @@ pub struct Chamber {
     pub atoms: Vec<Atom>,
     pub rays: Vec<WallRay>,
     pub orientation: Orientation,
+    pub splitter_mode: SplitterMode,
     pub physics_mode: PhysicsMode,
+    pub vortex_enabled: bool,
     pub level: u32,
     pub lives: u32,
     pub score: u32,
@@ -159,6 +210,7 @@ pub struct Chamber {
     pub level_cleared: bool,
     pub game_over: bool,
     rng_state: u64,
+    rapier: Option<RapierState>,
 }
 
 impl Chamber {
@@ -170,7 +222,9 @@ impl Chamber {
             atoms: Vec::new(),
             rays: Vec::new(),
             orientation: Orientation::Vertical,
+            splitter_mode: SplitterMode::Standard,
             physics_mode,
+            vortex_enabled: physics_mode == PhysicsMode::RapierChaos,
             level: level.max(1),
             lives: 2,
             score: 0,
@@ -179,13 +233,13 @@ impl Chamber {
             level_cleared: false,
             game_over: false,
             rng_state: 0x9E37_79B9_7F4A_7C15 ^ (level as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+            rapier: None,
         };
         chamber.start_level(level.max(1));
         chamber
     }
 
     fn next_rand_f32(&mut self) -> f32 {
-        // SplitMix64 deterministic PRNG (Wasm & test reproducible)
         self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.rng_state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -202,15 +256,26 @@ impl Chamber {
         self.paused = false;
         self.level_cleared = false;
         self.game_over = false;
-        // Classic progression: Level 1 has 2 atoms, +1 atom per level, lives match atom count
+
         let atom_count = (self.level as usize + 1).min(50);
         self.lives = atom_count as u32;
         self.time_remaining = 95.0 + (self.level as f32) * 25.0;
 
-        let base_speed = 9.2; // cells per second
+        let base_speed = 9.2;
         for i in 0..atom_count {
             let x = 2.5 + self.next_rand_f32() * (self.cols as f32 - 5.0);
             let y = 2.5 + self.next_rand_f32() * (self.rows as f32 - 5.0);
+
+            let (radius, mass_scale) = if self.physics_mode == PhysicsMode::RapierChaos {
+                match i % 3 {
+                    0 => (0.60, 2.8), // Heavy Juggernaut Atom
+                    1 => (0.34, 0.6), // Nimble Scout Atom
+                    _ => (0.44, 1.0), // Standard Atom
+                }
+            } else {
+                (0.44, 1.0)
+            };
+
             let (vx, vy) = match self.physics_mode {
                 PhysicsMode::Classic1992 { .. } => {
                     let sx = if self.next_rand_f32() < 0.5 {
@@ -225,22 +290,149 @@ impl Chamber {
                     };
                     (sx * base_speed, sy * base_speed)
                 }
-                PhysicsMode::ModernArcade => {
-                    // Varied non-45-degree arcade angles while avoiding near-axis stalls
+                PhysicsMode::ModernArcade | PhysicsMode::RapierChaos => {
                     let base_angle = (0.35 + self.next_rand_f32() * 0.85)
                         + (i % 4) as f32 * std::f32::consts::FRAC_PI_2;
-                    let speed = base_speed * 1.32;
+                    let speed = if mass_scale > 1.5 {
+                        base_speed * 1.05
+                    } else if mass_scale < 0.8 {
+                        base_speed * 1.52
+                    } else {
+                        base_speed * 1.32
+                    };
                     (base_angle.cos() * speed, base_angle.sin() * speed)
                 }
             };
+
             self.atoms.push(Atom {
                 x,
                 y,
                 vx,
                 vy,
-                radius: 0.44,
+                radius,
+                mass_scale,
                 phase: i as f32 * 1.1,
             });
+        }
+
+        if self.physics_mode == PhysicsMode::RapierChaos {
+            self.rebuild_rapier_world();
+        } else {
+            self.rapier = None;
+        }
+    }
+
+    fn rebuild_rapier_world(&mut self) {
+        let mut world = PhysicsWorld::default();
+        world.gravity = Vector::ZERO;
+
+        // Static anchor body holding outer chamber walls and internal captured/wall blocks
+        let wall_body = world.bodies.insert(RigidBodyBuilder::fixed());
+        let cols_f = self.cols as f32;
+        let rows_f = self.rows as f32;
+        let thick = 2.0;
+
+        // 4 outer boundary walls
+        for (cx, cy, hx, hy) in [
+            (cols_f * 0.5, -thick, cols_f * 0.5 + thick * 2.0, thick),
+            (
+                cols_f * 0.5,
+                rows_f + thick,
+                cols_f * 0.5 + thick * 2.0,
+                thick,
+            ),
+            (-thick, rows_f * 0.5, thick, rows_f * 0.5 + thick * 2.0),
+            (
+                cols_f + thick,
+                rows_f * 0.5,
+                thick,
+                rows_f * 0.5 + thick * 2.0,
+            ),
+        ] {
+            let col = ColliderBuilder::cuboid(hx, hy)
+                .translation(Vector::new(cx, cy))
+                .restitution(1.0)
+                .friction(0.0)
+                .restitution_combine_rule(CoefficientCombineRule::Max)
+                .friction_combine_rule(CoefficientCombineRule::Min);
+            world
+                .colliders
+                .insert_with_parent(col, wall_body, &mut world.bodies);
+        }
+
+        let mut atom_bodies = Vec::with_capacity(self.atoms.len());
+        for atom in &self.atoms {
+            let rb = RigidBodyBuilder::dynamic()
+                .translation(Vector::new(atom.x, atom.y))
+                .linvel(Vector::new(atom.vx, atom.vy))
+                .linear_damping(0.0)
+                .angular_damping(0.0)
+                .ccd_enabled(true)
+                .can_sleep(false);
+            let col = ColliderBuilder::ball(atom.radius)
+                .density(atom.mass_scale)
+                .restitution(1.0)
+                .friction(0.0)
+                .restitution_combine_rule(CoefficientCombineRule::Max)
+                .friction_combine_rule(CoefficientCombineRule::Min);
+            let (bh, _) = world.insert(rb, col);
+            atom_bodies.push(bh);
+        }
+
+        self.rapier = Some(RapierState {
+            world,
+            atom_bodies,
+            wall_colliders: Vec::new(),
+            wall_body,
+        });
+        self.sync_rapier_wall_colliders();
+    }
+
+    fn sync_rapier_wall_colliders(&mut self) {
+        let Some(ref mut rs) = self.rapier else {
+            return;
+        };
+
+        for ch in rs.wall_colliders.drain(..) {
+            rs.world.colliders.remove(
+                ch,
+                &mut rs.world.islands,
+                &mut rs.world.bodies,
+                &mut rs.world.soft_bodies,
+                true,
+            );
+        }
+
+        // Merge horizontal runs of solid cells per row into compact cuboid colliders
+        for r in 0..self.rows {
+            let mut c = 0;
+            while c < self.cols {
+                if matches!(self.cells[r * self.cols + c], Cell::Wall | Cell::Captured) {
+                    let start_c = c;
+                    while c < self.cols
+                        && matches!(self.cells[r * self.cols + c], Cell::Wall | Cell::Captured)
+                    {
+                        c += 1;
+                    }
+                    let span = (c - start_c) as f32;
+                    let cx = start_c as f32 + span * 0.5;
+                    let cy = r as f32 + 0.5;
+                    let col = ColliderBuilder::cuboid(span * 0.5, 0.5)
+                        .translation(Vector::new(cx, cy))
+                        .restitution(1.0)
+                        .friction(0.0)
+                        .restitution_combine_rule(CoefficientCombineRule::Max)
+                        .friction_combine_rule(CoefficientCombineRule::Min);
+                    let handle = rs.world.colliders.insert_with_parent(
+                        col,
+                        rs.wall_body,
+                        &mut rs.world.bodies,
+                    );
+                    rs.wall_colliders.push(handle);
+                } else {
+                    c += 1;
+                }
+            }
         }
     }
 
@@ -273,7 +465,7 @@ impl Chamber {
         cleared as f32 / (self.cols * self.rows) as f32
     }
 
-    /// Fires up to two opposite growing rays from `(col, row)` if no rays are currently active.
+    /// Fires wall splitter rays from `(col, row)` according to `self.splitter_mode`.
     pub fn fire_wall(&mut self, col: usize, row: usize) -> Vec<SimEvent> {
         let mut events = Vec::new();
         if self.paused || self.game_over || self.level_cleared || !self.rays.is_empty() {
@@ -283,42 +475,57 @@ impl Chamber {
             return events;
         }
 
-        let dirs = match self.orientation {
-            Orientation::Horizontal => [RayDir::Left, RayDir::Right],
-            Orientation::Vertical => [RayDir::Up, RayDir::Down],
+        let specs: &[(RayDir, u8, bool)] = match (self.splitter_mode, self.orientation) {
+            (SplitterMode::Standard, Orientation::Horizontal) => {
+                &[(RayDir::Left, 0, true), (RayDir::Right, 1, false)]
+            }
+            (SplitterMode::Standard, Orientation::Vertical) => {
+                &[(RayDir::Up, 0, true), (RayDir::Down, 1, false)]
+            }
+            (SplitterMode::QuadCross, _) => &[
+                (RayDir::Up, 0, true),
+                (RayDir::Down, 1, false),
+                (RayDir::Left, 0, false),
+                (RayDir::Right, 1, false),
+            ],
+            (SplitterMode::DiagonalSlash, Orientation::Vertical) => {
+                // `╱` slash (Up-Right + Down-Left)
+                &[(RayDir::UpRight, 0, true), (RayDir::DownLeft, 1, false)]
+            }
+            (SplitterMode::DiagonalSlash, Orientation::Horizontal) => {
+                // `╲` backslash (Up-Left + Down-Right)
+                &[(RayDir::UpLeft, 0, true), (RayDir::DownRight, 1, false)]
+            }
         };
 
-        // First dir starts at `(col, row)`, opposite dir starts 1 cell adjacent if open
-        self.rays.push(WallRay {
-            origin_col: col,
-            origin_row: row,
-            dir: dirs[0],
-            side: 0,
-            extent_cells: 0.25,
-        });
-
-        let (dx, dy) = dirs[1].step();
-        let adj_c = col as isize + dx;
-        let adj_r = row as isize + dy;
-        if !self.is_solid(adj_c, adj_r) {
-            self.rays.push(WallRay {
-                origin_col: adj_c as usize,
-                origin_row: adj_r as usize,
-                dir: dirs[1],
-                side: 1,
-                extent_cells: 0.25,
-            });
+        for &(dir, side, include_origin) in specs {
+            let (sc, sr) = if include_origin {
+                (col as isize, row as isize)
+            } else {
+                let (dx, dy) = dir.step();
+                (col as isize + dx, row as isize + dy)
+            };
+            if !self.is_solid(sc, sr) {
+                self.rays.push(WallRay {
+                    origin_col: sc as usize,
+                    origin_row: sr as usize,
+                    dir,
+                    side,
+                    extent_cells: 0.25,
+                });
+            }
         }
 
-        events.push(SimEvent::WallStarted {
-            col,
-            row,
-            orientation: self.orientation,
-        });
+        if !self.rays.is_empty() {
+            events.push(SimEvent::WallStarted {
+                col,
+                row,
+                orientation: self.orientation,
+            });
+        }
         events
     }
 
-    /// Steps simulation forward by `dt` seconds with internal sub-stepping for CCD precision.
     pub fn step(&mut self, dt: f32) -> Vec<SimEvent> {
         let mut events = Vec::new();
         if self.paused || self.game_over || self.level_cleared {
@@ -334,11 +541,16 @@ impl Chamber {
                 return events;
             }
         }
+
         let substeps = 4;
         let sub_dt = clamped_dt / substeps as f32;
 
         for _ in 0..substeps {
-            self.step_atoms(sub_dt, &mut events);
+            if self.physics_mode == PhysicsMode::RapierChaos {
+                self.step_rapier_atoms(sub_dt, &mut events);
+            } else {
+                self.step_atoms(sub_dt, &mut events);
+            }
             self.step_rays(sub_dt, &mut events);
             if self.game_over || self.level_cleared {
                 break;
@@ -347,18 +559,92 @@ impl Chamber {
         events
     }
 
+    fn step_rapier_atoms(&mut self, dt: f32, events: &mut Vec<SimEvent>) {
+        if self.rapier.is_none() {
+            self.rebuild_rapier_world();
+        }
+        let cols_f = self.cols as f32;
+        let rows_f = self.rows as f32;
+        let vortex_on = self.vortex_enabled;
+        let vx_center = cols_f * 0.5;
+        let vy_center = rows_f * 0.5;
+
+        let Some(ref mut rs) = self.rapier else {
+            return;
+        };
+
+        rs.world.integration_parameters.dt = dt;
+
+        // Apply optional Quantum Vortex orbital & centripetal swirl acceleration before stepping
+        if vortex_on {
+            for &bh in &rs.atom_bodies {
+                if let Some(rb) = rs.world.bodies.get_mut(bh) {
+                    let pos = rb.translation();
+                    let dx = vx_center - pos.x;
+                    let dy = vy_center - pos.y;
+                    let dist = (dx * dx + dy * dy).sqrt().max(1.2);
+                    let nx = dx / dist;
+                    let ny = dy / dist;
+                    // Tangential swirl (-ny, nx) + soft radial pull
+                    let pull = (16.0 / (dist + 1.5)).min(7.5);
+                    let swirl = (22.0 / (dist + 1.2)).min(11.0);
+                    let ax = nx * pull - ny * swirl;
+                    let ay = ny * pull + nx * swirl;
+                    let vel = rb.linvel();
+                    rb.set_linvel(Vector::new(vel.x + ax * dt, vel.y + ay * dt), true);
+                }
+            }
+        }
+
+        rs.world.step();
+
+        // Sync Rapier rigid bodies back to `self.atoms` and detect impact bounces
+        for (i, &bh) in rs.atom_bodies.iter().enumerate() {
+            if let Some(rb) = rs.world.bodies.get_mut(bh)
+                && let Some(atom) = self.atoms.get_mut(i)
+            {
+                let pos = rb.translation();
+                let mut vel = rb.linvel();
+
+                // Maintain lively arcade speed band [6.8, 17.5] cells/s
+                let spd = (vel.x * vel.x + vel.y * vel.y).sqrt();
+                if spd > 1e-4 && !(6.8..=17.5).contains(&spd) {
+                    let target = spd.clamp(6.8, 17.5);
+                    vel = vel * (target / spd);
+                    rb.set_linvel(vel, true);
+                }
+
+                // Detect sharp velocity vector deflection (> ~35 deg) to emit bounce audio/spark
+                let dot = atom.vx * vel.x + atom.vy * vel.y;
+                let mag_prod = ((atom.vx * atom.vx + atom.vy * atom.vy)
+                    * (vel.x * vel.x + vel.y * vel.y))
+                    .sqrt();
+                if mag_prod > 1.0 && (dot / mag_prod) < 0.80 {
+                    events.push(SimEvent::AtomBounced { x: pos.x, y: pos.y });
+                }
+
+                let r = atom.radius;
+                atom.x = pos.x.clamp(r, cols_f - r);
+                atom.y = pos.y.clamp(r, rows_f - r);
+                atom.vx = vel.x;
+                atom.vy = vel.y;
+                atom.phase += dt * (6.0 + spd * 0.25);
+            }
+        }
+    }
+
     fn step_atoms(&mut self, dt: f32, events: &mut Vec<SimEvent>) {
         let corner_fix = match self.physics_mode {
             PhysicsMode::Classic1992 {
                 corner_bounce_fix, ..
             } => corner_bounce_fix,
-            PhysicsMode::ModernArcade => true,
+            PhysicsMode::ModernArcade | PhysicsMode::RapierChaos => true,
         };
         let collide_atoms = match self.physics_mode {
             PhysicsMode::Classic1992 {
                 atom_collisions, ..
             } => atom_collisions,
-            PhysicsMode::ModernArcade => true,
+            PhysicsMode::ModernArcade | PhysicsMode::RapierChaos => true,
         };
 
         for idx in 0..self.atoms.len() {
@@ -385,12 +671,10 @@ impl Chamber {
                 a.x = next_x;
                 bounced = true;
             } else if self.circle_hits_solid(next_x, next_y, a.radius) {
-                // True diagonal vertex corner hit!
                 if corner_fix {
                     a.vx = -a.vx;
                     a.vy = -a.vy;
                 } else {
-                    // Historic sequential-axis quirk: flips only X, causing corner skimming
                     a.vx = -a.vx;
                 }
                 bounced = true;
@@ -418,14 +702,12 @@ impl Chamber {
                         let nx = dx / dist;
                         let ny = dy / dist;
 
-                        // Separate overlap symmetrically
                         let overlap = 0.5 * (min_dist - dist);
                         self.atoms[i].x -= nx * overlap;
                         self.atoms[i].y -= ny * overlap;
                         self.atoms[j].x += nx * overlap;
                         self.atoms[j].y += ny * overlap;
 
-                        // Elastic equal-mass velocity impulse along normal
                         let dvx = self.atoms[i].vx - self.atoms[j].vx;
                         let dvy = self.atoms[i].vy - self.atoms[j].vy;
                         let rel_norm = dvx * nx + dvy * ny;
@@ -471,17 +753,16 @@ impl Chamber {
             return;
         }
 
-        let ray_speed = 24.0; // cells per second
+        let ray_speed = 24.0;
         let mut anchored_any = false;
         let mut idx = 0;
 
         while idx < self.rays.len() {
-            // Check if any atom intersects this growing ray
             let occupied = self.rays[idx].occupied_cells(self.cols, self.rows);
             let mut hit_pos = None;
             'outer: for &(c, r) in &occupied {
                 for atom in &self.atoms {
-                    if circle_intersects_cell(atom.x, atom.y, atom.radius * 0.92, c, r) {
+                    if circle_intersects_cell(atom.x, atom.y, atom.radius * 0.90, c, r) {
                         hit_pos = Some((atom.x, atom.y));
                         break 'outer;
                     }
@@ -503,15 +784,18 @@ impl Chamber {
                 continue;
             }
 
-            // Advance ray
-            self.rays[idx].extent_cells += ray_speed * dt;
+            let step_scale = if self.rays[idx].dir.is_diagonal() {
+                0.78
+            } else {
+                1.0
+            };
+            self.rays[idx].extent_cells += ray_speed * step_scale * dt;
             let steps = self.rays[idx].extent_cells.floor() as isize;
             let (dx, dy) = self.rays[idx].dir.step();
             let tip_c = self.rays[idx].origin_col as isize + dx * steps;
             let tip_r = self.rays[idx].origin_row as isize + dy * steps;
 
             if self.is_solid(tip_c, tip_r) {
-                // Ray anchored against boundary or existing wall!
                 let ray = self.rays.remove(idx);
                 let mut sealed = 0usize;
                 for (c, r) in ray.occupied_cells(self.cols, self.rows) {
@@ -533,6 +817,9 @@ impl Chamber {
 
         if anchored_any {
             let newly_captured = self.capture_atom_free_regions();
+            if self.physics_mode == PhysicsMode::RapierChaos {
+                self.sync_rapier_wall_colliders();
+            }
             let ratio = self.cleared_ratio();
             if newly_captured > 0 {
                 self.score += (newly_captured as u32) * 50;
@@ -557,8 +844,6 @@ impl Chamber {
         }
     }
 
-    /// Connected-component flood fill across all `Cell::Active` regions; any region containing
-    /// zero atoms is converted to `Cell::Captured`.
     pub fn capture_atom_free_regions(&mut self) -> usize {
         let total = self.cols * self.rows;
         let mut visited = vec![false; total];
@@ -634,24 +919,44 @@ impl Chamber {
             return;
         }
 
-        // Grant +45s emergency overtime; in ModernArcade also spawn a high-speed rogue hazard atom
         self.time_remaining = 45.0;
         let mut spawned_hazard = false;
-        if self.physics_mode == PhysicsMode::ModernArcade && self.atoms.len() < 64 {
+        if matches!(
+            self.physics_mode,
+            PhysicsMode::ModernArcade | PhysicsMode::RapierChaos
+        ) && self.atoms.len() < 64
+        {
             for _ in 0..32 {
                 let c = (self.next_rand_f32() * self.cols as f32).floor() as usize;
                 let r = (self.next_rand_f32() * self.rows as f32).floor() as usize;
                 if c < self.cols && r < self.rows && self.cell(c, r) == Cell::Active {
                     let ang = 0.4 + self.next_rand_f32() * 0.8;
                     let spd = 13.5;
-                    self.atoms.push(Atom {
+                    let new_atom = Atom {
                         x: c as f32 + 0.5,
                         y: r as f32 + 0.5,
                         vx: ang.cos() * spd,
                         vy: ang.sin() * spd,
                         radius: 0.44,
+                        mass_scale: 1.0,
                         phase: 0.0,
-                    });
+                    };
+                    if let Some(ref mut rs) = self.rapier {
+                        let rb = RigidBodyBuilder::dynamic()
+                            .translation(Vector::new(new_atom.x, new_atom.y))
+                            .linvel(Vector::new(new_atom.vx, new_atom.vy))
+                            .linear_damping(0.0)
+                            .ccd_enabled(true)
+                            .can_sleep(false);
+                        let col = ColliderBuilder::ball(new_atom.radius)
+                            .restitution(1.0)
+                            .friction(0.0)
+                            .restitution_combine_rule(CoefficientCombineRule::Max)
+                            .friction_combine_rule(CoefficientCombineRule::Min);
+                        let (bh, _) = rs.world.insert(rb, col);
+                        rs.atom_bodies.push(bh);
+                    }
+                    self.atoms.push(new_atom);
                     spawned_hazard = true;
                     break;
                 }
@@ -680,7 +985,6 @@ mod tests {
     #[test]
     fn vertical_wall_captures_empty_chamber_and_clears_at_75_percent() {
         let mut chamber = Chamber::new(1, PhysicsMode::default());
-        // Place both atoms near the far-left column so slicing at col=6 captures columns 7..28 (>75%)
         chamber.atoms = vec![
             Atom {
                 x: 2.0,
@@ -688,6 +992,7 @@ mod tests {
                 vx: 0.0,
                 vy: 0.0,
                 radius: 0.4,
+                mass_scale: 1.0,
                 phase: 0.0,
             },
             Atom {
@@ -696,6 +1001,7 @@ mod tests {
                 vx: 0.0,
                 vy: 0.0,
                 radius: 0.4,
+                mass_scale: 1.0,
                 phase: 0.0,
             },
         ];
@@ -706,23 +1012,20 @@ mod tests {
             chamber.step(0.03);
         }
 
-        assert!(
-            chamber.level_cleared,
-            "expected >=75% chamber capture to clear level"
-        );
+        assert!(chamber.level_cleared);
         assert!(chamber.cleared_ratio() >= CLEAR_TARGET_RATIO);
     }
 
     #[test]
     fn independent_dual_rays_allow_unhit_side_to_anchor() {
         let mut chamber = Chamber::new(2, PhysicsMode::default());
-        // Atom sits directly above (10, 10) at (10.5, 6.5) to shatter the Up ray while Down ray anchors
         chamber.atoms = vec![Atom {
             x: 10.5,
             y: 6.5,
             vx: 0.0,
             vy: 0.0,
             radius: 0.45,
+            mass_scale: 1.0,
             phase: 0.0,
         }];
         chamber.lives = 3;
@@ -733,17 +1036,9 @@ mod tests {
             chamber.step(0.02);
         }
 
-        assert_eq!(chamber.lives, 2, "Up ray collision should cost 1 life");
-        assert_eq!(
-            chamber.cell(10, 19),
-            Cell::Wall,
-            "Down ray should independently finish anchoring to bottom wall"
-        );
-        assert_eq!(
-            chamber.cell(10, 2),
-            Cell::Active,
-            "Shattered Up ray cells should remain Active"
-        );
+        assert_eq!(chamber.lives, 2);
+        assert_eq!(chamber.cell(10, 19), Cell::Wall);
+        assert_eq!(chamber.cell(10, 2), Cell::Active);
     }
 
     #[test]
@@ -753,12 +1048,10 @@ mod tests {
         chamber.time_remaining = 0.02;
         chamber.lives = 2;
 
-        // Paused step must not advance clock or atoms
         chamber.paused = true;
         assert!(chamber.step(0.05).is_empty());
         assert!((chamber.time_remaining - 0.02).abs() < 1e-6);
 
-        // Unpaused step crosses 0s -> loses 1 life, enters 45s overtime, spawns hazard atom
         chamber.paused = false;
         let events = chamber.step(0.05);
         assert_eq!(chamber.lives, 1);
@@ -770,11 +1063,48 @@ mod tests {
                 .any(|e| matches!(e, SimEvent::TimeExpired { lives_left: 1, .. }))
         );
 
-        // Final timeout with 1 life triggers GameOver
         chamber.time_remaining = 0.01;
         let end_events = chamber.step(0.05);
         assert_eq!(chamber.lives, 0);
         assert!(chamber.game_over);
         assert!(end_events.iter().any(|e| matches!(e, SimEvent::GameOver)));
+    }
+
+    #[test]
+    fn quad_cross_and_diagonal_slash_capture_polygonal_regions() {
+        // 1. DiagonalSlash (`╱` NE/SW) slices top-left triangle when atoms sit in bottom-right
+        let mut diag = Chamber::new(1, PhysicsMode::default());
+        diag.splitter_mode = SplitterMode::DiagonalSlash;
+        diag.orientation = Orientation::Vertical;
+        diag.atoms = vec![Atom {
+            x: 22.5,
+            y: 15.5,
+            vx: 0.0,
+            vy: 0.0,
+            radius: 0.4,
+            mass_scale: 1.0,
+            phase: 0.0,
+        }];
+        diag.fire_wall(6, 6);
+        for _ in 0..35 {
+            diag.step(0.03);
+        }
+        assert_eq!(
+            diag.cell(1, 1),
+            Cell::Captured,
+            "Diagonal slash should seal and capture top-left triangular corner"
+        );
+
+        // 2. RapierChaos rigid-body simulation advances variable-mass bodies within bounds
+        let mut chaos = Chamber::new(3, PhysicsMode::RapierChaos);
+        chaos.splitter_mode = SplitterMode::QuadCross;
+        assert!(chaos.atoms.iter().any(|a| a.mass_scale > 2.0));
+        for _ in 0..25 {
+            chaos.step(0.02);
+        }
+        for a in &chaos.atoms {
+            assert!(a.x >= 0.0 && a.x <= chaos.cols as f32);
+            assert!(a.y >= 0.0 && a.y <= chaos.rows as f32);
+        }
     }
 }

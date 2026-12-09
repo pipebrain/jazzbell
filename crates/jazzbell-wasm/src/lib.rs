@@ -1,7 +1,16 @@
-//! WebAssembly + `wgpu` (WebGPU with automatic WebGL2 fallback) frontend for JazzBell.
+//! WebAssembly + `wgpu` (WebGPU with automatic WebGL2 fallback) frontend for JazzBell v0.0.2.
+//! Supports three distinct presentation & physics modes:
+//! - `"classic"`: Freeware clean-room 1992 VGA/Win3.1 pixel-art & classic rules
+//! - `"modern"`: WebGPU procedural 3D shaders, shockwaves, bug fixes & continuous vector physics
+//! - `"original"`: Uses bitmaps & WAV audio extracted live from user-supplied `JEZZBALL.EXE`
 
+pub mod atlas;
+
+use atlas::SpriteAtlas;
+#[cfg(target_arch = "wasm32")]
+use atlas::{ATLAS_H, ATLAS_W};
 use bytemuck::{Pod, Zeroable};
-use jazzbell_extract::{BinaryFormat, extract_from_bytes};
+use jazzbell_extract::{BinaryFormat, DecodedBitmap, ExtractedWave, extract_from_bytes};
 #[cfg(target_arch = "wasm32")]
 use jazzbell_sim::Cell;
 use jazzbell_sim::{Chamber, Orientation, PhysicsMode, SimEvent};
@@ -14,6 +23,13 @@ pub use jazzbell_sim as sim;
 
 #[cfg(target_arch = "wasm32")]
 const MAX_INSTANCES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualEdition {
+    Classic,
+    Modern,
+    Original,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -34,6 +50,8 @@ struct Spark {
     max_life: f32,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     color: [f32; 4],
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    is_ring: bool,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -43,6 +61,8 @@ struct GpuState {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    atlas_texture: wgpu::Texture,
+    atlas_bind_group: wgpu::BindGroup,
     instance_buffer: wgpu::Buffer,
     backend_label: String,
 }
@@ -50,6 +70,12 @@ struct GpuState {
 #[wasm_bindgen]
 pub struct JazzBellEngine {
     chamber: Chamber,
+    edition: VisualEdition,
+    atlas: SpriteAtlas,
+    has_original_data: bool,
+    extracted_bitmaps: Vec<DecodedBitmap>,
+    extracted_waves: Vec<ExtractedWave>,
+    audio_events: Vec<String>,
     sparks: Vec<Spark>,
     aim_cell: Option<(usize, usize)>,
     imported_summary: String,
@@ -58,10 +84,34 @@ pub struct JazzBellEngine {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn upload_atlas_pixels(queue: &wgpu::Queue, texture: &wgpu::Texture, rgba: &[u8]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some((ATLAS_W * 4) as u32),
+            rows_per_image: Some(ATLAS_H as u32),
+        },
+        wgpu::Extent3d {
+            width: ATLAS_W as u32,
+            height: ATLAS_H as u32,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
 async fn try_init_backend(
     canvas: web_sys::HtmlCanvasElement,
     backends: wgpu::Backends,
     use_downlevel_limits: bool,
+    initial_atlas: &[u8],
 ) -> Result<GpuState, String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends,
@@ -113,6 +163,73 @@ async fn try_init_backend(
     let format = config.format;
     surface.configure(&device, &config);
 
+    // Create nearest-neighbor sprite atlas texture for Classic (clean-room) & Original (JEZZBALL.EXE)
+    let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("jazzbell-sprite-atlas"),
+        size: wgpu::Extent3d {
+            width: ATLAS_W as u32,
+            height: ATLAS_H as u32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    upload_atlas_pixels(&queue, &atlas_texture, initial_atlas);
+
+    let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("jazzbell-nearest-sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    });
+
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("jazzbell-atlas-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    multisampled: false,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+
+    let atlas_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("jazzbell-atlas-bg"),
+        layout: &bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&atlas_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&atlas_sampler),
+            },
+        ],
+    });
+
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("jazzbell-wgsl"),
         source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
@@ -120,7 +237,7 @@ async fn try_init_backend(
 
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("jazzbell-pipeline-layout"),
-        bind_group_layouts: &[],
+        bind_group_layouts: &[Some(&bind_group_layout)],
         immediate_size: 0,
     });
 
@@ -185,6 +302,8 @@ async fn try_init_backend(
         queue,
         config,
         pipeline,
+        atlas_texture,
+        atlas_bind_group,
         instance_buffer,
         backend_label,
     })
@@ -192,27 +311,46 @@ async fn try_init_backend(
 
 #[wasm_bindgen]
 impl JazzBellEngine {
-    /// Initializes JazzBell on an HTML `<canvas>`, trying WebGPU first and
-    /// gracefully falling back to WebGL2 on older or blocklisted mobile devices.
+    /// Initializes JazzBell v0.0.2 on an HTML `<canvas>` (defaulting to Modern mode,
+    /// with instant 1-click switching to freeware Classic or Bring-Your-Own Original).
     #[cfg(target_arch = "wasm32")]
     pub async fn create(canvas: web_sys::HtmlCanvasElement) -> Result<JazzBellEngine, JsValue> {
         console_error_panic_hook::set_once();
 
-        let gpu =
-            match try_init_backend(canvas.clone(), wgpu::Backends::BROWSER_WEBGPU, false).await {
-                Ok(state) => state,
-                Err(_webgpu_err) => try_init_backend(canvas, wgpu::Backends::GL, true)
-                    .await
-                    .map_err(|gl_err| JsValue::from_str(&format!("GPU init failed: {gl_err}")))?,
-            };
+        let atlas = SpriteAtlas::new_cleanroom();
+        let gpu = match try_init_backend(
+            canvas.clone(),
+            wgpu::Backends::BROWSER_WEBGPU,
+            false,
+            &atlas.rgba,
+        )
+        .await
+        {
+            Ok(state) => state,
+            Err(_webgpu_err) => try_init_backend(canvas, wgpu::Backends::GL, true, &atlas.rgba)
+                .await
+                .map_err(|gl_err| JsValue::from_str(&format!("GPU init failed: {gl_err}")))?,
+        };
 
         Ok(Self {
-            chamber: Chamber::new(1, PhysicsMode::default()),
+            chamber: Chamber::new(1, PhysicsMode::ModernArcade),
+            edition: VisualEdition::Modern,
+            atlas,
+            has_original_data: false,
+            extracted_bitmaps: Vec::new(),
+            extracted_waves: Vec::new(),
+            audio_events: Vec::with_capacity(32),
             sparks: Vec::with_capacity(256),
             aim_cell: None,
-            imported_summary: "Procedural Neo-1992 pack active (drop JEZZBALL.EXE anytime)".into(),
+            imported_summary:
+                "Freeware clean-room & modern assets ready (drop JEZZBALL.EXE for Original mode)"
+                    .into(),
             gpu,
         })
+    }
+
+    pub fn version(&self) -> String {
+        env!("CARGO_PKG_VERSION").to_string()
     }
 
     pub fn backend_name(&self) -> String {
@@ -224,6 +362,44 @@ impl JazzBellEngine {
         {
             "NativeHeadless".to_string()
         }
+    }
+
+    /// Switches between `"classic"` (freeware clean-room 1992), `"modern"` (WebGPU overhaul + fixes),
+    /// and `"original"` (user-supplied `JEZZBALL.EXE` data).
+    pub fn set_game_mode(&mut self, mode: &str) {
+        let new_edition = match mode {
+            "classic" => VisualEdition::Classic,
+            "original" => VisualEdition::Original,
+            _ => VisualEdition::Modern,
+        };
+        let prev_physics = self.chamber.physics_mode;
+        self.edition = new_edition;
+
+        let target_physics = match new_edition {
+            VisualEdition::Classic | VisualEdition::Original => PhysicsMode::Classic1992 {
+                corner_bounce_fix: false,
+                atom_collisions: false,
+            },
+            VisualEdition::Modern => PhysicsMode::ModernArcade,
+        };
+
+        if prev_physics != target_physics {
+            self.chamber.physics_mode = target_physics;
+            self.chamber.start_level(self.chamber.level);
+            self.sparks.clear();
+        }
+    }
+
+    pub fn game_mode(&self) -> String {
+        match self.edition {
+            VisualEdition::Classic => "classic".to_string(),
+            VisualEdition::Modern => "modern".to_string(),
+            VisualEdition::Original => "original".to_string(),
+        }
+    }
+
+    pub fn has_original_assets(&self) -> bool {
+        self.has_original_data
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -264,7 +440,8 @@ impl JazzBellEngine {
         }
     }
 
-    pub fn set_physics_mode(&mut self, mode: &str, corner_fix: bool, atom_collisions: bool) {
+    /// Fine-grained physics override inside Settings dialog.
+    pub fn set_physics_override(&mut self, mode: &str, corner_fix: bool, atom_collisions: bool) {
         self.chamber.physics_mode = match mode {
             "modern" => PhysicsMode::ModernArcade,
             _ => PhysicsMode::Classic1992 {
@@ -314,7 +491,8 @@ impl JazzBellEngine {
         self.sparks.clear();
     }
 
-    /// Parses a user-dropped `JEZZBALL.EXE`, `WEP4UTIL.DLL`, or `.WAV` file in WebAssembly.
+    /// Parses a user-dropped `JEZZBALL.EXE`, `WEP4UTIL.DLL`, or `.WAV` file in WebAssembly,
+    /// packs extracted bitmaps into the GPU `Original` mode sprite atlas, and exposes WAV audio.
     pub fn import_asset_bytes(&mut self, filename: &str, bytes: &[u8]) -> Result<String, JsValue> {
         let bundle = extract_from_bytes(bytes)
             .map_err(|e| JsValue::from_str(&format!("{filename}: {e}")))?;
@@ -325,16 +503,92 @@ impl JazzBellEngine {
             BinaryFormat::RiffWave => "RIFF WAVE Audio",
         };
 
+        if !bundle.bitmaps.is_empty() {
+            self.extracted_bitmaps = bundle.bitmaps.clone();
+            self.atlas.pack_original_bitmaps(&self.extracted_bitmaps);
+            #[cfg(target_arch = "wasm32")]
+            upload_atlas_pixels(&self.gpu.queue, &self.gpu.atlas_texture, &self.atlas.rgba);
+        }
+
+        if !bundle.waves.is_empty() {
+            if bundle.format == BinaryFormat::RiffWave {
+                self.extracted_waves.push(jazzbell_extract::ExtractedWave {
+                    id: filename.to_string(),
+                    wav_bytes: bytes.to_vec(),
+                });
+            } else {
+                self.extracted_waves = bundle.waves.clone();
+            }
+        }
+
+        if !self.extracted_bitmaps.is_empty() || !self.extracted_waves.is_empty() {
+            self.has_original_data = true;
+        }
+
         let summary = format!(
-            "{} — {} ({} total resources, {} decoded DIB bitmaps, {} WAV sounds)",
+            "{} — {} ({} resources, {} DIB bitmaps, {} WAV sounds)",
             filename,
             fmt_label,
             bundle.resources.len(),
-            bundle.bitmaps.len(),
-            bundle.waves.len()
+            self.extracted_bitmaps.len(),
+            self.extracted_waves.len()
         );
         self.imported_summary = summary.clone();
         Ok(summary)
+    }
+
+    pub fn extracted_bitmap_count(&self) -> usize {
+        self.extracted_bitmaps.len()
+    }
+
+    pub fn extracted_bitmap_meta(&self, idx: usize) -> String {
+        match self.extracted_bitmaps.get(idx) {
+            Some(b) => format!(
+                "{} ({}x{}, {}bpp)",
+                b.id, b.width, b.height, b.bits_per_pixel
+            ),
+            None => String::new(),
+        }
+    }
+
+    pub fn extracted_bitmap_width(&self, idx: usize) -> u32 {
+        self.extracted_bitmaps.get(idx).map_or(0, |b| b.width)
+    }
+
+    pub fn extracted_bitmap_height(&self, idx: usize) -> u32 {
+        self.extracted_bitmaps.get(idx).map_or(0, |b| b.height)
+    }
+
+    pub fn extracted_bitmap_rgba(&self, idx: usize) -> Vec<u8> {
+        self.extracted_bitmaps
+            .get(idx)
+            .map_or_else(Vec::new, |b| b.rgba.clone())
+    }
+
+    pub fn extracted_wave_count(&self) -> usize {
+        self.extracted_waves.len()
+    }
+
+    pub fn extracted_wave_name(&self, idx: usize) -> String {
+        self.extracted_waves
+            .get(idx)
+            .map_or_else(String::new, |w| w.id.clone())
+    }
+
+    pub fn extracted_wave_bytes(&self, idx: usize) -> Vec<u8> {
+        self.extracted_waves
+            .get(idx)
+            .map_or_else(Vec::new, |w| w.wav_bytes.clone())
+    }
+
+    /// Returns newline-separated `"kind|pan_nx|param"` audio cues generated during the last tick.
+    pub fn drain_audio_events(&mut self) -> String {
+        if self.audio_events.is_empty() {
+            return String::new();
+        }
+        let joined = self.audio_events.join("\n");
+        self.audio_events.clear();
+        joined
     }
 
     pub fn asset_summary(&self) -> String {
@@ -351,6 +605,10 @@ impl JazzBellEngine {
 
     pub fn score(&self) -> u32 {
         self.chamber.score
+    }
+
+    pub fn time_remaining_sec(&self) -> u32 {
+        self.chamber.time_remaining.ceil() as u32
     }
 
     pub fn cleared_percent(&self) -> u32 {
@@ -374,29 +632,79 @@ impl JazzBellEngine {
         self.render_frame();
     }
 
+    fn push_audio(&mut self, cue: &str, nx: f32, param: f32) {
+        if self.audio_events.len() < 24 {
+            self.audio_events
+                .push(format!("{cue}|{:.3}|{:.3}", nx.clamp(0.0, 1.0), param));
+        }
+    }
+
     fn process_events(&mut self, events: &[SimEvent]) {
+        let cols_f = self.chamber.cols as f32;
         for ev in events {
             match *ev {
                 SimEvent::AtomBounced { x, y } => {
-                    self.spawn_burst(x, y, 5, [0.25, 0.94, 1.0, 0.9], 4.5);
+                    self.push_audio("bounce", x / cols_f, 1.0);
+                    if self.edition == VisualEdition::Modern {
+                        self.spawn_burst(x, y, 5, [0.25, 0.94, 1.0, 0.9], 4.5);
+                        self.spawn_ring(x, y, [0.25, 0.94, 1.0, 0.55]);
+                    }
                 }
                 SimEvent::WallStarted { col, row, .. } => {
-                    self.spawn_burst(
-                        col as f32 + 0.5,
-                        row as f32 + 0.5,
-                        10,
-                        [1.0, 0.75, 0.1, 0.95],
-                        6.0,
+                    let cx = col as f32 + 0.5;
+                    let cy = row as f32 + 0.5;
+                    self.push_audio("wall_start", cx / cols_f, 1.0);
+                    if self.edition == VisualEdition::Modern {
+                        self.spawn_burst(cx, cy, 10, [1.0, 0.75, 0.1, 0.95], 6.0);
+                    }
+                }
+                SimEvent::WallAnchored { cells_sealed } => {
+                    self.push_audio("wall_lock", 0.5, cells_sealed as f32);
+                }
+                SimEvent::WallShattered { x, y } => {
+                    self.push_audio("shatter", x / cols_f, 1.0);
+                    let count = if self.edition == VisualEdition::Modern {
+                        28
+                    } else {
+                        10
+                    };
+                    self.spawn_burst(x, y, count, [1.0, 0.22, 0.34, 1.0], 11.0);
+                    if self.edition == VisualEdition::Modern {
+                        self.spawn_ring(x, y, [1.0, 0.22, 0.34, 0.9]);
+                    }
+                }
+                SimEvent::AreaCaptured {
+                    newly_captured,
+                    cleared_ratio,
+                } => {
+                    self.push_audio(
+                        "capture",
+                        0.5,
+                        cleared_ratio + newly_captured as f32 * 0.002,
                     );
                 }
-                SimEvent::WallAnchored { .. } => {}
-                SimEvent::WallShattered { x, y } => {
-                    self.spawn_burst(x, y, 28, [1.0, 0.22, 0.34, 1.0], 11.0);
+                SimEvent::LevelCleared { level, .. } => {
+                    self.push_audio("level_clear", 0.5, level as f32);
                 }
-                SimEvent::AreaCaptured { .. }
-                | SimEvent::LevelCleared { .. }
-                | SimEvent::GameOver => {}
+                SimEvent::GameOver => {
+                    self.push_audio("game_over", 0.5, 1.0);
+                }
             }
+        }
+    }
+
+    fn spawn_ring(&mut self, x: f32, y: f32, color: [f32; 4]) {
+        if self.sparks.len() < 384 {
+            self.sparks.push(Spark {
+                x,
+                y,
+                vx: 0.0,
+                vy: 0.0,
+                life: 0.28,
+                max_life: 0.28,
+                color,
+                is_ring: true,
+            });
         }
     }
 
@@ -415,6 +723,7 @@ impl JazzBellEngine {
                 life: 0.38,
                 max_life: 0.38,
                 color,
+                is_ring: false,
             });
         }
     }
@@ -470,6 +779,21 @@ impl JazzBellEngine {
                 label: Some("jazzbell-encoder"),
             });
 
+        let clear_color = match self.edition {
+            VisualEdition::Modern => wgpu::Color {
+                r: 0.018,
+                g: 0.032,
+                b: 0.075,
+                a: 1.0,
+            },
+            VisualEdition::Classic | VisualEdition::Original => wgpu::Color {
+                r: 0.08,
+                g: 0.09,
+                b: 0.11,
+                a: 1.0,
+            },
+        };
+
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("jazzbell-pass"),
@@ -478,12 +802,7 @@ impl JazzBellEngine {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.018,
-                            g: 0.032,
-                            b: 0.075,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -494,6 +813,7 @@ impl JazzBellEngine {
             });
 
             pass.set_pipeline(&self.gpu.pipeline);
+            pass.set_bind_group(0, &self.gpu.atlas_bind_group, &[]);
             pass.set_vertex_buffer(0, self.gpu.instance_buffer.slice(..));
             pass.draw(0..6, 0..(count as u32));
         }
@@ -513,102 +833,213 @@ impl JazzBellEngine {
             [-1.0 + gx * cw, 1.0 - gy * ch, gw * cw, gh * ch]
         };
 
-        let mut out = Vec::with_capacity(self.chamber.cols * self.chamber.rows + 128);
+        let mut out = Vec::with_capacity(self.chamber.cols * self.chamber.rows + 160);
+        let tile_row_base = match self.edition {
+            VisualEdition::Classic => 0usize,
+            VisualEdition::Original => 2usize,
+            VisualEdition::Modern => 0usize,
+        };
 
         // 1. Chamber grid cells
         for r in 0..self.chamber.rows {
             for c in 0..self.chamber.cols {
-                let kind = match self.chamber.cell(c, r) {
-                    Cell::Active => 0.0,
-                    Cell::Captured => 1.0,
-                    Cell::Wall => 2.0,
-                };
-                out.push(GpuInstance {
-                    rect: to_ndc(c as f32, r as f32, 1.0, 1.0),
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    extra: [kind, 0.0, 1.0, 1.0],
-                });
+                match self.edition {
+                    VisualEdition::Modern => {
+                        let kind = match self.chamber.cell(c, r) {
+                            Cell::Active => 0.0,
+                            Cell::Captured => 1.0,
+                            Cell::Wall => 2.0,
+                        };
+                        out.push(GpuInstance {
+                            rect: to_ndc(c as f32, r as f32, 1.0, 1.0),
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            extra: [kind, 0.0, 0.0, 0.0],
+                        });
+                    }
+                    VisualEdition::Classic | VisualEdition::Original => {
+                        let tile_col = match self.chamber.cell(c, r) {
+                            Cell::Active => 0,
+                            Cell::Captured => 1,
+                            Cell::Wall => 2,
+                        };
+                        let (u0, v0) = SpriteAtlas::tile_uv(tile_col, tile_row_base);
+                        out.push(GpuInstance {
+                            rect: to_ndc(c as f32, r as f32, 1.0, 1.0),
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            extra: [10.0, 0.0, u0, v0],
+                        });
+                    }
+                }
             }
         }
 
-        // 2. Ghost aim guide line (essential for touchscreens so finger never hides aim!)
+        // 2. Aiming reticle / laser guide
         if self.chamber.rays.is_empty()
             && !self.chamber.level_cleared
             && !self.chamber.game_over
             && let Some((ac, ar)) = self.aim_cell
             && self.chamber.cell(ac, ar) == Cell::Active
         {
-            match self.chamber.orientation {
-                Orientation::Horizontal => {
+            match self.edition {
+                VisualEdition::Modern => {
+                    match self.chamber.orientation {
+                        Orientation::Horizontal => {
+                            out.push(GpuInstance {
+                                rect: to_ndc(0.0, ar as f32 + 0.36, cols, 0.28),
+                                color: [0.0, 0.94, 1.0, 0.22],
+                                extra: [3.0, 0.0, 0.0, 0.0],
+                            });
+                        }
+                        Orientation::Vertical => {
+                            out.push(GpuInstance {
+                                rect: to_ndc(ac as f32 + 0.36, 0.0, 0.28, rows),
+                                color: [0.0, 0.94, 1.0, 0.22],
+                                extra: [3.0, 0.0, 0.0, 0.0],
+                            });
+                        }
+                    }
                     out.push(GpuInstance {
-                        rect: to_ndc(0.0, ar as f32 + 0.36, cols, 0.28),
-                        color: [0.0, 0.94, 1.0, 0.22],
-                        extra: [3.0, 0.0, 1.0, 1.0],
+                        rect: to_ndc(ac as f32 + 0.15, ar as f32 + 0.15, 0.7, 0.7),
+                        color: [1.0, 0.76, 0.05, 0.85],
+                        extra: [5.0, 0.0, 0.0, 0.0],
                     });
                 }
-                Orientation::Vertical => {
+                VisualEdition::Classic | VisualEdition::Original => {
+                    // Subtle 1992 Red/Blue directional guide + crisp pixel crosshair
+                    match self.chamber.orientation {
+                        Orientation::Horizontal => {
+                            out.push(GpuInstance {
+                                rect: to_ndc(0.0, ar as f32 + 0.42, ac as f32 + 0.5, 0.16),
+                                color: [0.95, 0.15, 0.22, 0.28],
+                                extra: [3.0, 0.0, 0.0, 0.0],
+                            });
+                            out.push(GpuInstance {
+                                rect: to_ndc(
+                                    ac as f32 + 0.5,
+                                    ar as f32 + 0.42,
+                                    cols - (ac as f32 + 0.5),
+                                    0.16,
+                                ),
+                                color: [0.20, 0.45, 1.0, 0.28],
+                                extra: [3.0, 0.0, 0.0, 0.0],
+                            });
+                        }
+                        Orientation::Vertical => {
+                            out.push(GpuInstance {
+                                rect: to_ndc(ac as f32 + 0.42, 0.0, 0.16, ar as f32 + 0.5),
+                                color: [0.95, 0.15, 0.22, 0.28],
+                                extra: [3.0, 0.0, 0.0, 0.0],
+                            });
+                            out.push(GpuInstance {
+                                rect: to_ndc(
+                                    ac as f32 + 0.42,
+                                    ar as f32 + 0.5,
+                                    0.16,
+                                    rows - (ar as f32 + 0.5),
+                                ),
+                                color: [0.20, 0.45, 1.0, 0.28],
+                                extra: [3.0, 0.0, 0.0, 0.0],
+                            });
+                        }
+                    }
+                    let (u0, v0) = SpriteAtlas::tile_uv(5, 0);
                     out.push(GpuInstance {
-                        rect: to_ndc(ac as f32 + 0.36, 0.0, 0.28, rows),
-                        color: [0.0, 0.94, 1.0, 0.22],
-                        extra: [3.0, 0.0, 1.0, 1.0],
+                        rect: to_ndc(ac as f32, ar as f32, 1.0, 1.0),
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        extra: [10.0, 0.0, u0, v0],
                     });
                 }
             }
-            // Emitter reticle
-            out.push(GpuInstance {
-                rect: to_ndc(ac as f32 + 0.15, ar as f32 + 0.15, 0.7, 0.7),
-                color: [1.0, 0.76, 0.05, 0.85],
-                extra: [5.0, 0.0, 1.0, 1.0],
-            });
         }
 
-        // 3. Active growing wall-splitter plasma rays
+        // 3. Active growing wall-splitter rays
         for ray in &self.chamber.rays {
             for (rc, rr) in ray.occupied_cells(self.chamber.cols, self.chamber.rows) {
-                // Outer neon halo
-                out.push(GpuInstance {
-                    rect: to_ndc(rc as f32 - 0.18, rr as f32 - 0.18, 1.36, 1.36),
-                    color: [0.0, 0.88, 1.0, 0.26],
-                    extra: [5.0, 0.0, 1.0, 1.0],
-                });
-                // Plasma core cell
-                out.push(GpuInstance {
-                    rect: to_ndc(rc as f32 + 0.08, rr as f32 + 0.08, 0.84, 0.84),
-                    color: [0.15, 0.94, 1.0, 0.96],
-                    extra: [3.0, 0.0, 1.0, 1.0],
-                });
+                match self.edition {
+                    VisualEdition::Modern => {
+                        let beam_color = if ray.side == 0 {
+                            [0.10, 0.94, 1.0, 0.96]
+                        } else {
+                            [1.0, 0.72, 0.12, 0.96]
+                        };
+                        out.push(GpuInstance {
+                            rect: to_ndc(rc as f32 - 0.18, rr as f32 - 0.18, 1.36, 1.36),
+                            color: [beam_color[0], beam_color[1], beam_color[2], 0.24],
+                            extra: [5.0, 0.0, 0.0, 0.0],
+                        });
+                        out.push(GpuInstance {
+                            rect: to_ndc(rc as f32 + 0.08, rr as f32 + 0.08, 0.84, 0.84),
+                            color: beam_color,
+                            extra: [3.0, 0.0, 0.0, 0.0],
+                        });
+                    }
+                    VisualEdition::Classic | VisualEdition::Original => {
+                        // Authentic 1992 Red (side 0) & Blue (side 1) pixel builder tiles!
+                        let tile_col = if ray.side == 0 { 3 } else { 4 };
+                        let (u0, v0) = SpriteAtlas::tile_uv(tile_col, tile_row_base);
+                        out.push(GpuInstance {
+                            rect: to_ndc(rc as f32, rr as f32, 1.0, 1.0),
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            extra: [10.0, 0.0, u0, v0],
+                        });
+                    }
+                }
             }
         }
 
-        // 4. Bouncing 3D Red-and-White Striped Jezz-Atoms
+        // 4. Bouncing Jezz-Atoms
         let aspect_y =
             (self.gpu.config.width as f32 / cols) / (self.gpu.config.height.max(1) as f32 / rows);
         for atom in &self.chamber.atoms {
             let rx = atom.radius * 1.04;
             let ry = rx * aspect_y.clamp(0.75, 1.35);
-            // Drop shadow
-            out.push(GpuInstance {
-                rect: to_ndc(atom.x - rx + 0.08, atom.y - ry + 0.10, rx * 2.0, ry * 2.0),
-                color: [0.01, 0.02, 0.05, 0.6],
-                extra: [5.0, 0.0, 1.0, 1.0],
-            });
-            // 3D sphere
-            out.push(GpuInstance {
-                rect: to_ndc(atom.x - rx, atom.y - ry, rx * 2.0, ry * 2.0),
-                color: [1.0, 1.0, 1.0, 1.0],
-                extra: [4.0, atom.phase, 1.0, 1.0],
-            });
+
+            match self.edition {
+                VisualEdition::Modern => {
+                    out.push(GpuInstance {
+                        rect: to_ndc(atom.x - rx + 0.08, atom.y - ry + 0.10, rx * 2.0, ry * 2.0),
+                        color: [0.01, 0.02, 0.05, 0.6],
+                        extra: [5.0, 0.0, 0.0, 0.0],
+                    });
+                    out.push(GpuInstance {
+                        rect: to_ndc(atom.x - rx, atom.y - ry, rx * 2.0, ry * 2.0),
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        extra: [4.0, atom.phase, 0.0, 0.0],
+                    });
+                }
+                VisualEdition::Classic | VisualEdition::Original => {
+                    // Quantize rotation into 8 crisp pixel-art sprite frames
+                    let norm_phase =
+                        atom.phase.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+                    let frame = ((norm_phase * 8.0).floor() as usize) & 7;
+                    let (u0, v0) = SpriteAtlas::tile_uv(frame, tile_row_base + 1);
+                    out.push(GpuInstance {
+                        rect: to_ndc(atom.x - rx, atom.y - ry, rx * 2.0, ry * 2.0),
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        extra: [10.0, 0.0, u0, v0],
+                    });
+                }
+            }
         }
 
-        // 5. Kinetic neon sparks
+        // 5. Kinetic sparks & expanding shockwave rings
         for s in &self.sparks {
             let t = (s.life / s.max_life).clamp(0.0, 1.0);
-            let r = 0.24 * t + 0.06;
-            out.push(GpuInstance {
-                rect: to_ndc(s.x - r, s.y - r, r * 2.0, r * 2.0),
-                color: [s.color[0], s.color[1], s.color[2], s.color[3] * t],
-                extra: [5.0, 0.0, 1.0, 1.0],
-            });
+            if s.is_ring {
+                let r = 0.25 + (1.0 - t) * 1.45;
+                out.push(GpuInstance {
+                    rect: to_ndc(s.x - r, s.y - r, r * 2.0, r * 2.0),
+                    color: [s.color[0], s.color[1], s.color[2], s.color[3] * t],
+                    extra: [6.0, 0.0, 0.0, 0.0],
+                });
+            } else {
+                let r = 0.24 * t + 0.06;
+                out.push(GpuInstance {
+                    rect: to_ndc(s.x - r, s.y - r, r * 2.0, r * 2.0),
+                    color: [s.color[0], s.color[1], s.color[2], s.color[3] * t],
+                    extra: [5.0, 0.0, 0.0, 0.0],
+                });
+            }
         }
 
         out

@@ -11,32 +11,33 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Renders an SVG at `2x` supersampling and box-downsamples to `target_size x target_size`
-/// for ultra-clean anti-aliased edges even at 16x16 and 32x32.
-fn render_svg_png(svg_bytes: &[u8], target_size: u32) -> Vec<u8> {
+/// Renders an SVG at `2x` or `4x` supersampling and box-downsamples to `target_w x target_h`
+/// in premultiplied RGBA space for crisp anti-aliased edges at every icon resolution.
+fn render_svg_png_rect(svg_bytes: &[u8], target_w: u32, target_h: u32) -> Vec<u8> {
     let opts = usvg::Options::default();
     let resolvers = usvg::Resolvers::default();
     let tree = usvg::Tree::from_data(svg_bytes, &opts, &resolvers).expect("valid brand SVG");
 
-    let supersample = if target_size <= 64 { 4 } else { 2 };
-    let hi_size = target_size * supersample;
+    let supersample = if target_w.max(target_h) <= 64 { 4 } else { 2 };
+    let hi_w = target_w * supersample;
+    let hi_h = target_h * supersample;
 
-    let mut hi_pixmap = tiny_skia::Pixmap::new(hi_size, hi_size).expect("allocate hi-res pixmap");
+    let mut hi_pixmap = tiny_skia::Pixmap::new(hi_w, hi_h).expect("allocate hi-res pixmap");
     let svg_size = tree.size();
-    let sx = hi_size as f32 / svg_size.width();
-    let sy = hi_size as f32 / svg_size.height();
+    let sx = hi_w as f32 / svg_size.width();
+    let sy = hi_h as f32 / svg_size.height();
     let transform = tiny_skia::Transform::from_scale(sx, sy);
 
     resvg::render(&tree, transform, &mut hi_pixmap.as_mut());
 
     let mut out_pixmap =
-        tiny_skia::Pixmap::new(target_size, target_size).expect("allocate output pixmap");
+        tiny_skia::Pixmap::new(target_w, target_h).expect("allocate output pixmap");
     let src = hi_pixmap.data();
     let dst = out_pixmap.data_mut();
-    let area = (supersample * supersample) as u32;
+    let area = supersample * supersample;
 
-    for y in 0..target_size {
-        for x in 0..target_size {
+    for y in 0..target_h {
+        for x in 0..target_w {
             let mut r = 0u32;
             let mut g = 0u32;
             let mut b = 0u32;
@@ -45,14 +46,14 @@ fn render_svg_png(svg_bytes: &[u8], target_size: u32) -> Vec<u8> {
                 for dx in 0..supersample {
                     let sx_i = x * supersample + dx;
                     let sy_i = y * supersample + dy;
-                    let idx = ((sy_i * hi_size + sx_i) * 4) as usize;
+                    let idx = ((sy_i * hi_w + sx_i) * 4) as usize;
                     r += src[idx] as u32;
                     g += src[idx + 1] as u32;
                     b += src[idx + 2] as u32;
                     a += src[idx + 3] as u32;
                 }
             }
-            let out_idx = ((y * target_size + x) * 4) as usize;
+            let out_idx = ((y * target_w + x) * 4) as usize;
             dst[out_idx] = ((r + area / 2) / area) as u8;
             dst[out_idx + 1] = ((g + area / 2) / area) as u8;
             dst[out_idx + 2] = ((b + area / 2) / area) as u8;
@@ -63,14 +64,17 @@ fn render_svg_png(svg_bytes: &[u8], target_size: u32) -> Vec<u8> {
     out_pixmap.encode_png().expect("encode PNG")
 }
 
-/// Packs multiple `(dimension, png_bytes)` frames into a standard Windows/Web `.ico` file.
+fn render_svg_png(svg_bytes: &[u8], size: u32) -> Vec<u8> {
+    render_svg_png_rect(svg_bytes, size, size)
+}
+
+/// Packs multiple `(dimension, png_bytes)` frames into a standard multi-layer `.ico` file.
 fn build_ico(frames: &[(u32, &[u8])]) -> Vec<u8> {
     let count = frames.len() as u16;
     let header_len = 6 + (frames.len() * 16);
     let total_payload: usize = frames.iter().map(|(_, data)| data.len()).sum();
     let mut out = Vec::with_capacity(header_len + total_payload);
 
-    // ICONDIR header: reserved=0, type=1 (icon), count
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
@@ -78,14 +82,14 @@ fn build_ico(frames: &[(u32, &[u8])]) -> Vec<u8> {
     let mut offset = header_len as u32;
     for &(dim, png) in frames {
         let dim_byte = if dim >= 256 { 0u8 } else { dim as u8 };
-        out.push(dim_byte); // width
-        out.push(dim_byte); // height
-        out.push(0); // palette colors (0 for truecolor PNG)
-        out.push(0); // reserved
-        out.extend_from_slice(&1u16.to_le_bytes()); // color planes
-        out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
-        out.extend_from_slice(&(png.len() as u32).to_le_bytes()); // byte size
-        out.extend_from_slice(&offset.to_le_bytes()); // file offset
+        out.push(dim_byte);
+        out.push(dim_byte);
+        out.push(0);
+        out.push(0);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
         offset += png.len() as u32;
     }
 
@@ -107,41 +111,65 @@ fn main() {
     let maskable_svg =
         fs::read(brand_dir.join("logo-maskable.svg")).expect("read logo-maskable.svg");
     let favicon_svg = fs::read(brand_dir.join("favicon.svg")).expect("read favicon.svg");
+    let pinned_svg =
+        fs::read(brand_dir.join("safari-pinned-tab.svg")).expect("read safari-pinned-tab.svg");
+    let og_svg = fs::read(brand_dir.join("og-card.svg")).expect("read og-card.svg");
 
-    // Copy vector icons directly for modern browsers & UI header
+    // Vector icons
     fs::write(web_dir.join("favicon.svg"), &favicon_svg).expect("write web/favicon.svg");
     fs::write(icons_dir.join("logo.svg"), &logo_svg).expect("write web/icons/logo.svg");
+    fs::write(icons_dir.join("safari-pinned-tab.svg"), &pinned_svg)
+        .expect("write safari-pinned-tab.svg");
 
-    // Favicon PNGs + multi-size favicon.ico
+    // Browser favicons (16, 32, 48 PNG + multi-resolution favicon.ico)
     let fav_16 = render_svg_png(&favicon_svg, 16);
     let fav_32 = render_svg_png(&favicon_svg, 32);
     let fav_48 = render_svg_png(&favicon_svg, 48);
     fs::write(icons_dir.join("favicon-16x16.png"), &fav_16).expect("write favicon-16x16.png");
     fs::write(icons_dir.join("favicon-32x32.png"), &fav_32).expect("write favicon-32x32.png");
+    fs::write(icons_dir.join("favicon-48x48.png"), &fav_48).expect("write favicon-48x48.png");
     let ico = build_ico(&[(16, &fav_16), (32, &fav_32), (48, &fav_48)]);
     fs::write(web_dir.join("favicon.ico"), ico).expect("write web/favicon.ico");
 
-    // iOS / iPadOS opaque 180x180 Apple Touch Icon
-    let apple_180 = render_svg_png(&apple_svg, 180);
-    fs::write(icons_dir.join("apple-touch-icon.png"), apple_180)
-        .expect("write apple-touch-icon.png");
+    // iOS & iPadOS opaque full-bleed Apple Touch Icons (120, 152, 167, 180 + root fallback)
+    for size in [120u32, 152, 167, 180] {
+        let png = render_svg_png(&apple_svg, size);
+        fs::write(
+            icons_dir.join(format!("apple-touch-icon-{size}x{size}.png")),
+            &png,
+        )
+        .expect("write sized apple-touch-icon");
+        if size == 180 {
+            fs::write(icons_dir.join("apple-touch-icon.png"), &png)
+                .expect("write web/icons/apple-touch-icon.png");
+            fs::write(web_dir.join("apple-touch-icon.png"), &png)
+                .expect("write root web/apple-touch-icon.png");
+        }
+    }
 
-    // Standard PWA / Android / Desktop icons ("purpose": "any")
-    let icon_192 = render_svg_png(&logo_svg, 192);
-    let icon_512 = render_svg_png(&logo_svg, 512);
-    fs::write(icons_dir.join("icon-192.png"), icon_192).expect("write icon-192.png");
-    fs::write(icons_dir.join("icon-512.png"), icon_512).expect("write icon-512.png");
+    // Android, Chrome & Desktop PWA icons ("purpose": "any")
+    for size in [72u32, 96, 128, 144, 192, 256, 384, 512] {
+        let png = render_svg_png(&logo_svg, size);
+        fs::write(icons_dir.join(format!("icon-{size}.png")), png)
+            .expect("write standard PWA icon");
+    }
 
-    // Android Adaptive / Maskable PWA icons ("purpose": "maskable", 80% W3C safe zone)
-    let mask_192 = render_svg_png(&maskable_svg, 192);
-    let mask_512 = render_svg_png(&maskable_svg, 512);
-    fs::write(icons_dir.join("icon-maskable-192.png"), mask_192)
-        .expect("write icon-maskable-192.png");
-    fs::write(icons_dir.join("icon-maskable-512.png"), mask_512)
-        .expect("write icon-maskable-512.png");
+    // Android Adaptive / Maskable PWA icons ("purpose": "maskable", 80% W3C safe circle)
+    for size in [192u32, 512] {
+        let png = render_svg_png(&maskable_svg, size);
+        fs::write(icons_dir.join(format!("icon-maskable-{size}.png")), png)
+            .expect("write maskable PWA icon");
+    }
+
+    // Windows tile + OpenGraph social preview card (1200x630)
+    let mstile_150 = render_svg_png(&apple_svg, 150);
+    fs::write(icons_dir.join("mstile-150x150.png"), mstile_150).expect("write mstile-150x150.png");
+
+    let og_card = render_svg_png_rect(&og_svg, 1200, 630);
+    fs::write(icons_dir.join("og-card.png"), og_card).expect("write og-card.png");
 
     println!(
-        "Generated full JazzBell icon suite in {}",
+        "Generated complete JazzBell v0.0.2 icon suite in {}",
         web_dir.display()
     );
 }

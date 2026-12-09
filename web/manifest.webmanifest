@@ -1,7 +1,9 @@
 {
+  "id": "./",
   "name": "JazzBell",
   "short_name": "JazzBell",
-  "description": "Retro-modern Rust + WebGPU + WebAssembly engine for your copy of JezzBall with pluggable physics.",
+  "version": "0.0.2",
+  "description": "Rust + WebGPU + WebAssembly engine with freeware clean-room Classic 1992, overhauled Modern, and Bring-Your-Own Original JezzBall modes.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
@@ -17,8 +19,44 @@
       "purpose": "any"
     },
     {
+      "src": "icons/icon-72.png",
+      "sizes": "72x72",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-96.png",
+      "sizes": "96x96",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-128.png",
+      "sizes": "128x128",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-144.png",
+      "sizes": "144x144",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
       "src": "icons/icon-192.png",
       "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-256.png",
+      "sizes": "256x256",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-384.png",
+      "sizes": "384x384",
       "type": "image/png",
       "purpose": "any"
     },

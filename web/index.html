@@ -4,15 +4,42 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#0B132B">
-  <meta name="description" content="JazzBell — Rust + WebGPU + WebAssembly engine for playing your copy of JezzBall on any device.">
-  <title>JazzBell</title>
-  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <meta name="description" content="JazzBell v0.0.2 — Rust + WebGPU + WebAssembly engine featuring freeware clean-room Classic 1992, Modern overhaul, and Bring-Your-Own Original JezzBall modes.">
+  <title>JazzBell v0.0.2</title>
+
+  <!-- Desktop & Vector Favicons -->
+  <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="48x48" href="icons/favicon-48x48.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="icons/favicon-16x16.png">
+  <link rel="mask-icon" href="icons/safari-pinned-tab.svg" color="#00e5ff">
+
+  <!-- iOS & iPadOS Home Screen Touch Icons -->
+  <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon-180x180.png">
+  <link rel="apple-touch-icon" sizes="167x167" href="icons/apple-touch-icon-167x167.png">
+  <link rel="apple-touch-icon" sizes="152x152" href="icons/apple-touch-icon-152x152.png">
+  <link rel="apple-touch-icon" sizes="120x120" href="icons/apple-touch-icon-120x120.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="JazzBell">
+
+  <!-- Android / PWA Manifest & Windows Tile -->
   <link rel="manifest" href="manifest.webmanifest">
+  <meta name="msapplication-TileColor" content="#0b132b">
+  <meta name="msapplication-config" content="browserconfig.xml">
+
+  <!-- OpenGraph / Social Card -->
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="JazzBell v0.0.2">
+  <meta property="og:description" content="Play Classic (freeware clean-room 1992), Modern (WebGPU shaders & physics fixes), or Original (your JEZZBALL.EXE) in any browser.">
+  <meta property="og:image" content="icons/og-card.png">
+  <meta name="twitter:card" content="summary_large_image">
+
   <link rel="stylesheet" href="styles.css">
 </head>
-<body>
+<body data-edition="modern">
   <header class="topbar">
     <div class="brand">
       <img
@@ -23,10 +50,29 @@
         fetchpriority="high"
       >
       <div class="brand-text">
-        <h1>JazzBell</h1>
+        <div class="title-row">
+          <h1>JazzBell</h1>
+          <span id="version-badge" class="ver-pill">v0.0.2</span>
+        </div>
         <span id="gpu-badge" class="badge">Initializing GPU…</span>
       </div>
     </div>
+
+    <fieldset class="mode-switcher" aria-label="Game mode">
+      <legend class="sr-only">Select game mode</legend>
+      <label class="mode-pill">
+        <input type="radio" name="game-edition" value="classic">
+        <span>Classic</span>
+      </label>
+      <label class="mode-pill">
+        <input type="radio" name="game-edition" value="modern" checked>
+        <span>Modern</span>
+      </label>
+      <label class="mode-pill">
+        <input type="radio" name="game-edition" value="original">
+        <span>Original</span>
+      </label>
+    </fieldset>
 
     <dl class="hud" aria-label="Game status">
       <div class="hud-stat">
@@ -42,6 +88,10 @@
         <dd><span id="stat-cleared">0</span>% <small>/ 75%</small></dd>
       </div>
       <div class="hud-stat">
+        <dt>Time</dt>
+        <dd><span id="stat-time">120</span>s</dd>
+      </div>
+      <div class="hud-stat">
         <dt>Score</dt>
         <dd id="stat-score">0</dd>
       </div>
@@ -49,15 +99,26 @@
 
     <div class="actions">
       <button type="button" id="btn-orient" class="btn btn-accent" aria-label="Toggle wall splitter orientation">
-        Axis: <strong id="orient-label">Vertical ↕</strong>
+        <strong id="orient-label">Vertical ↕</strong>
+      </button>
+      <button type="button" id="btn-mute" class="btn" aria-pressed="false" aria-label="Mute or unmute sound and music">
+        Sound: <strong id="mute-label">On</strong>
       </button>
       <button type="button" id="btn-open-settings" class="btn">
-        Assets &amp; Physics
+        Options &amp; EXE
       </button>
     </div>
   </header>
 
   <main class="stage-wrap">
+    <div id="original-notice" class="mode-callout" hidden>
+      <p>
+        <strong>Original Mode</strong> uses bitmaps and WAV audio extracted from your own copy of <code>JEZZBALL.EXE</code>
+        (currently showing clean-room fallback sprites until imported).
+      </p>
+      <button type="button" id="btn-import-prompt" class="btn btn-accent">Import JEZZBALL.EXE</button>
+    </div>
+
     <div class="canvas-frame">
       <canvas id="chamber-canvas" width="1120" height="800" aria-label="JazzBell containment chamber"></canvas>
 
@@ -70,62 +131,89 @@
   </main>
 
   <footer class="bottombar">
-    <p id="asset-status" class="asset-pill">Procedural Neo-1992 pack active — import your <code>JEZZBALL.EXE</code> anytime.</p>
+    <p id="asset-status" class="asset-pill">
+      Modern Mode active — WebGPU shaders, bug fixes &amp; <em>Neon Containment</em> synthwave.
+    </p>
     <p class="controls-hint">
-      Desktop: Left-click fire · Right-click / <kbd>Space</kbd> rotate · Touch: Drag to aim &amp; flick axis, release to fire
+      Click fire · Right-click / <kbd>Space</kbd> rotate · Touch: Drag to aim &amp; flick axis, release to fire
     </p>
   </footer>
 
   <dialog id="settings-dialog" closedby="any" aria-labelledby="dialog-title">
     <div class="dialog-inner">
       <div class="dialog-header">
-        <h2 id="dialog-title">Bring-Your-Own Assets &amp; Physics</h2>
+        <h2 id="dialog-title">Game Modes, Audio &amp; Original Assets</h2>
         <form method="dialog">
           <button type="submit" class="btn" value="close">Close</button>
         </form>
       </div>
 
-      <section class="dialog-section" aria-labelledby="byoe-heading">
-        <h3 id="byoe-heading">Import Original <code>JEZZBALL.EXE</code></h3>
+      <section class="dialog-section" aria-labelledby="audio-heading">
+        <h3 id="audio-heading">Freeware Sound &amp; Original Music Mixer</h3>
         <p>
-          Drop your original 16-bit Windows <code>JEZZBALL.EXE</code>, <code>WEP4UTIL.DLL</code>, or <code>.WAV</code> files below.
-          Files are parsed locally in WebAssembly and cached in your browser's IndexedDB—nothing leaves your device.
+          <strong>Classic</strong> plays clean-room 11 kHz 8-bit retro PCM &amp; <em>Chamber '92</em> FM chiptune;
+          <strong>Modern</strong> plays stereo-panned synth SFX &amp; <em>Neon Containment</em> synthwave;
+          <strong>Original</strong> plays decoded <code>.WAV</code> resources from your <code>JEZZBALL.EXE</code>.
+        </p>
+
+        <div class="toggles">
+          <label class="toggle-row" for="chk-music">
+            <input type="checkbox" id="chk-music" class="visually-hidden-fallback" checked>
+            <span>Enable background music</span>
+          </label>
+        </div>
+
+        <div class="slider-grid">
+          <label for="rng-sfx">Sound Effects Volume</label>
+          <input type="range" id="rng-sfx" min="0" max="100" value="75" style="--progress: 75%;">
+
+          <label for="rng-music">Music Volume</label>
+          <input type="range" id="rng-music" min="0" max="100" value="45" style="--progress: 45%;">
+        </div>
+      </section>
+
+      <section class="dialog-section" aria-labelledby="byoe-heading">
+        <h3 id="byoe-heading">Original Mode — Import <code>JEZZBALL.EXE</code></h3>
+        <p>
+          Drop your 16-bit Windows <code>JEZZBALL.EXE</code>, <code>WEP4UTIL.DLL</code>, or <code>.WAV</code> files below.
+          Resources are extracted locally in WebAssembly and cached in IndexedDB for <strong>Original</strong> mode.
         </p>
         <label class="file-drop" for="exe-input" id="drop-zone">
           <span>Choose or drop <code>JEZZBALL.EXE</code> / <code>.DLL</code> / <code>.WAV</code></span>
           <input id="exe-input" type="file" accept=".exe,.EXE,.dll,.DLL,.wav,.WAV">
         </label>
         <p id="dialog-asset-report" class="report-box" role="status">No external binary cached yet.</p>
+        <div id="asset-gallery" class="asset-gallery" hidden></div>
       </section>
 
       <section class="dialog-section" aria-labelledby="physics-heading">
-        <h3 id="physics-heading">Physics Engine &amp; Bug-Fix Patches</h3>
+        <h3 id="physics-heading">Physics &amp; Bug-Fix Overrides</h3>
         <fieldset class="choice-group">
-          <legend>Simulation Backend</legend>
+          <legend>Active Physics Backend</legend>
           <label class="choice-card">
-            <input type="radio" name="physics-mode" value="classic" checked>
+            <input type="radio" name="physics-mode" value="classic">
             <span>
-              <strong>Classic 1992 (45° Grid Vector)</strong>
-              <small>Authentic constant-speed diagonal motion and independent dual splitter rays.</small>
+              <strong>1992 Grid Vector (45° Constant Speed)</strong>
+              <small>Default for Classic &amp; Original modes.</small>
             </span>
           </label>
           <label class="choice-card">
-            <input type="radio" name="physics-mode" value="modern">
+            <input type="radio" name="physics-mode" value="modern" checked>
             <span>
-              <strong>Modern Arcade (Continuous Vector + Elastic Momentum)</strong>
-              <small>Arbitrary bounce angles with elastic atom-to-atom collisions.</small>
+              <strong>Modern Continuous Vector + Elastic Momentum</strong>
+              <small>Default for Modern mode (arbitrary angles &amp; atom-to-atom collisions).</small>
             </span>
           </label>
         </fieldset>
 
         <div class="toggles">
-          <label class="toggle-row">
-            <input type="checkbox" id="chk-corner-fix" checked>
+          <label class="toggle-row" for="chk-corner-fix">
+            <input type="checkbox" id="chk-corner-fix" class="visually-hidden-fallback" checked>
             <span>Fix 1992 simultaneous X+Y corner-skimming reflection bug</span>
           </label>
-          <label class="toggle-row">
-            <input type="checkbox" id="chk-atom-collide">
-            <span>Enable atom-to-atom collisions in Classic 1992 mode</span>
+          <label class="toggle-row" for="chk-atom-collide">
+            <input type="checkbox" id="chk-atom-collide" class="visually-hidden-fallback">
+            <span>Enable atom-to-atom collisions in 1992 Grid mode</span>
           </label>
         </div>
 

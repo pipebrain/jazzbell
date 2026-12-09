@@ -55,7 +55,9 @@ pub struct WallRay {
     pub origin_col: usize,
     pub origin_row: usize,
     pub dir: RayDir,
-    /// Continuous progress in cells from `(origin_col, origin_row)` inclusive (`>= 0.5`).
+    /// `0` for primary ray (Red in 1992 Classic), `1` for opposite ray (Blue in 1992 Classic).
+    pub side: u8,
+    /// Continuous progress in cells from `(origin_col, origin_row)` inclusive (`>= 0.25`).
     pub extent_cells: f32,
 }
 
@@ -148,6 +150,7 @@ pub struct Chamber {
     pub level: u32,
     pub lives: u32,
     pub score: u32,
+    pub time_remaining: f32,
     pub level_cleared: bool,
     pub game_over: bool,
     rng_state: u64,
@@ -166,6 +169,7 @@ impl Chamber {
             level: level.max(1),
             lives: 2,
             score: 0,
+            time_remaining: 120.0,
             level_cleared: false,
             game_over: false,
             rng_state: 0x9E37_79B9_7F4A_7C15 ^ (level as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
@@ -194,6 +198,7 @@ impl Chamber {
         // Classic progression: Level 1 has 2 atoms, +1 atom per level, lives match atom count
         let atom_count = (self.level as usize + 1).min(50);
         self.lives = atom_count as u32;
+        self.time_remaining = 95.0 + (self.level as f32) * 25.0;
 
         let base_speed = 9.2; // cells per second
         for i in 0..atom_count {
@@ -281,6 +286,7 @@ impl Chamber {
             origin_col: col,
             origin_row: row,
             dir: dirs[0],
+            side: 0,
             extent_cells: 0.25,
         });
 
@@ -292,6 +298,7 @@ impl Chamber {
                 origin_col: adj_c as usize,
                 origin_row: adj_r as usize,
                 dir: dirs[1],
+                side: 1,
                 extent_cells: 0.25,
             });
         }
@@ -312,6 +319,7 @@ impl Chamber {
         }
 
         let clamped_dt = dt.clamp(0.0, 0.05);
+        self.time_remaining = (self.time_remaining - clamped_dt).max(0.0);
         let substeps = 4;
         let sub_dt = clamped_dt / substeps as f32;
 
@@ -522,8 +530,10 @@ impl Chamber {
             if ratio >= CLEAR_TARGET_RATIO {
                 self.rays.clear();
                 self.level_cleared = true;
-                let bonus =
-                    ((ratio - CLEAR_TARGET_RATIO) * 5000.0).round() as u32 + self.lives * 500;
+                let time_bonus = (self.time_remaining.floor() as u32) * 10;
+                let bonus = ((ratio - CLEAR_TARGET_RATIO) * 5000.0).round() as u32
+                    + self.lives * 500
+                    + time_bonus;
                 self.score += bonus;
                 events.push(SimEvent::LevelCleared {
                     level: self.level,

@@ -1,9 +1,13 @@
-// Instanced 2.5D Retro-Modern WGSL shader for JazzBell (compatible with WebGPU & WebGL2).
+// Instanced 2.5D Modern + Nearest-Neighbor Pixel-Art Atlas WGSL shader for JazzBell v0.0.2.
+// Compatible with both WebGPU and WebGL2 via wgpu.
+
+@group(0) @binding(0) var atlas_tex: texture_2d<f32>;
+@group(0) @binding(1) var atlas_sampler: sampler;
 
 struct InstanceInput {
     @location(0) rect: vec4<f32>,   // (x, y, w, h) in NDC [-1.0, 1.0]
     @location(1) color: vec4<f32>,  // RGBA tint
-    @location(2) extra: vec4<f32>,  // (kind, phase, aspect, intensity)
+    @location(2) extra: vec4<f32>,  // (kind, phase, atlas_u0, atlas_v0)
 };
 
 struct VertexOutput {
@@ -15,7 +19,6 @@ struct VertexOutput {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput {
-    // 2 triangles (6 vertices) forming unit quad [0, 1] x [0, 1]
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0),
         vec2<f32>(1.0, 0.0),
@@ -38,10 +41,19 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    // Sample sprite atlas in uniform control flow (8 cols x 4 rows => tile UV span 0.125 x 0.25)
+    let atlas_uv = vec2<f32>(in.extra.z + in.uv.x * 0.125, in.extra.w + in.uv.y * 0.25);
+    let atlas_sample = textureSample(atlas_tex, atlas_sampler, atlas_uv);
+
     let kind = i32(round(in.extra.x));
     let phase = in.extra.y;
 
-    // 0: Active chamber grid cell
+    // 10: Pixel-art / Original extracted DIB sprite atlas tile
+    if (kind == 10) {
+        return atlas_sample * in.color;
+    }
+
+    // 0: Modern active chamber grid cell
     if (kind == 0) {
         let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
         let border = 1.0 - smoothstep(0.0, 0.06, edge);
@@ -50,7 +62,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(mix(base, grid_line, border * 0.65), 1.0);
     }
 
-    // 1: Captured chamber cell (dark obsidian-teal diagonal scanline)
+    // 1: Modern captured chamber cell (dark obsidian-teal diagonal scanline)
     if (kind == 1) {
         let diag = abs(fract((in.uv.x + in.uv.y) * 2.0) - 0.5);
         let stripe = smoothstep(0.35, 0.48, diag);
@@ -59,7 +71,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(mix(c0, c1, stripe), 1.0);
     }
 
-    // 2: Anchored solid wall block (beveled metallic cyan)
+    // 2: Modern anchored solid wall block (beveled metallic cyan)
     if (kind == 2) {
         let bevel_tl = (1.0 - in.uv.x) * 0.35 + (1.0 - in.uv.y) * 0.35;
         let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
@@ -69,7 +81,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(lit, 1.0);
     }
 
-    // 3: Growing neon wall-splitter plasma beam
+    // 3: Modern growing neon wall-splitter plasma beam
     if (kind == 3) {
         let cx = abs(in.uv.x - 0.5) * 2.0;
         let cy = abs(in.uv.y - 0.5) * 2.0;
@@ -79,7 +91,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(neon, in.color.a);
     }
 
-    // 4: Procedural 3D rotating Red & White Striped Jezz-Atom
+    // 4: Modern procedural 3D rotating Red & White Striped Jezz-Atom
     if (kind == 4) {
         let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
         let r2 = dot(p, p);
@@ -89,7 +101,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let z = sqrt(max(0.0, 1.0 - r2));
         let normal = normalize(vec3<f32>(p.x, -p.y, z));
 
-        // Tilted (-26 deg) rotating barber-pole latitude bands wrapped over 3D sphere
         let cos_a = 0.8988;
         let sin_a = -0.4384;
         let tilted_y = p.x * sin_a + p.y * cos_a - (1.0 - z) * 0.22;
@@ -98,9 +109,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
         let crimson = vec3<f32>(0.92, 0.04, 0.18);
         let pearl = vec3<f32>(0.95, 0.97, 1.0);
-        var albedo = mix(pearl, crimson, band);
+        let albedo = mix(pearl, crimson, band);
 
-        // Directional studio lighting + cyan neon rim bounce
         let light_dir = normalize(vec3<f32>(-0.48, 0.55, 0.68));
         let ndotl = max(0.0, dot(normal, light_dir));
         let diffuse = 0.28 + 0.78 * ndotl;
@@ -109,12 +119,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let spec = pow(max(0.0, dot(normal, half_vec)), 42.0);
         let rim = pow(1.0 - z, 2.6);
 
-        var shaded = albedo * diffuse
+        let shaded = albedo * diffuse
             + vec3<f32>(1.0, 1.0, 1.0) * spec * 0.85
             + vec3<f32>(0.18, 0.92, 1.0) * rim * 0.42;
 
         let alpha = 1.0 - smoothstep(0.92, 1.0, sqrt(r2));
         return vec4<f32>(shaded, alpha);
+    }
+
+    // 6: Modern expanding neon shockwave ring
+    if (kind == 6) {
+        let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
+        let dist = length(p);
+        let ring = 1.0 - smoothstep(0.0, 0.16, abs(dist - 0.82));
+        return vec4<f32>(in.color.rgb, in.color.a * ring);
     }
 
     // 5: Soft radial neon spark / aim guide

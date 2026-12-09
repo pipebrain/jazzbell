@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
+  <defs>
+    <radialGradient id="og-bg" cx="58%" cy="46%" r="75%">
+      <stop offset="0%" stop-color="#172A5A" />
+      <stop offset="55%" stop-color="#0B132B" />
+      <stop offset="100%" stop-color="#050814" />
+    </radialGradient>
+    <linearGradient id="og-cap" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#040A17" />
+      <stop offset="100%" stop-color="#07192E" />
+    </linearGradient>
+    <clipPath id="og-atom">
+      <circle cx="690" cy="315" r="168" />
+    </clipPath>
+    <linearGradient id="og-pearl" x1="20%" y1="15%" x2="85%" y2="88%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="55%" stop-color="#E4ECF9" />
+      <stop offset="100%" stop-color="#9FB4D6" />
+    </linearGradient>
+    <linearGradient id="og-crimson" x1="15%" y1="10%" x2="88%" y2="90%">
+      <stop offset="0%" stop-color="#FF4757" />
+      <stop offset="48%" stop-color="#E60026" />
+      <stop offset="100%" stop-color="#8C001A" />
+    </linearGradient>
+    <radialGradient id="og-shade" cx="38%" cy="32%" r="68%" fx="34%" fy="28%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18" />
+      <stop offset="48%" stop-color="#0D1530" stop-opacity="0.0" />
+      <stop offset="78%" stop-color="#080D22" stop-opacity="0.44" />
+      <stop offset="100%" stop-color="#030510" stop-opacity="0.82" />
+    </radialGradient>
+    <linearGradient id="og-spec" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0" />
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="630" fill="url(#og-bg)" />
+  <rect width="456" height="630" fill="url(#og-cap)" />
+
+  <g stroke="#0E2D4A" stroke-width="3" stroke-opacity="0.55">
+    <line x1="0" y1="120" x2="456" y2="-40" />
+    <line x1="0" y1="210" x2="456" y2="50" />
+    <line x1="0" y1="300" x2="456" y2="140" />
+    <line x1="0" y1="390" x2="456" y2="230" />
+    <line x1="0" y1="480" x2="456" y2="320" />
+    <line x1="0" y1="570" x2="456" y2="410" />
+    <line x1="0" y1="660" x2="456" y2="500" />
+  </g>
+
+  <g stroke="#233C75" stroke-width="2" stroke-opacity="0.5">
+    <line x1="540" y1="0" x2="540" y2="630" />
+    <line x1="624" y1="0" x2="624" y2="630" />
+    <line x1="708" y1="0" x2="708" y2="630" />
+    <line x1="792" y1="0" x2="792" y2="630" />
+    <line x1="876" y1="0" x2="876" y2="630" />
+    <line x1="960" y1="0" x2="960" y2="630" />
+    <line x1="1044" y1="0" x2="1044" y2="630" />
+    <line x1="1128" y1="0" x2="1128" y2="630" />
+    <line x1="456" y1="90" x2="1200" y2="90" />
+    <line x1="456" y1="174" x2="1200" y2="174" />
+    <line x1="456" y1="258" x2="1200" y2="258" />
+    <line x1="456" y1="342" x2="1200" y2="342" />
+    <line x1="456" y1="426" x2="1200" y2="426" />
+    <line x1="456" y1="510" x2="1200" y2="510" />
+    <line x1="456" y1="594" x2="1200" y2="594" />
+  </g>
+
+  <!-- Dual-headed Neon Splitter Beam at x=456 -->
+  <line x1="456" y1="74" x2="456" y2="556" stroke="#00C8FF" stroke-width="56" stroke-opacity="0.12" stroke-linecap="round" />
+  <line x1="456" y1="74" x2="456" y2="556" stroke="#00E5FF" stroke-width="32" stroke-opacity="0.26" stroke-linecap="round" />
+  <line x1="456" y1="74" x2="456" y2="556" stroke="#4DF7FF" stroke-width="15" stroke-opacity="0.7" stroke-linecap="round" />
+  <line x1="456" y1="74" x2="456" y2="556" stroke="#F2FFFF" stroke-width="6.5" stroke-linecap="round" />
+
+  <path d="M 456 38 L 498 98 L 470 86 L 456 104 L 442 86 L 414 98 Z" fill="#38F6FF" />
+  <path d="M 456 47 L 480 82 L 456 73 L 432 82 Z" fill="#FFFFFF" />
+  <path d="M 456 592 L 498 532 L 470 544 L 456 526 L 442 544 L 414 532 Z" fill="#38F6FF" />
+  <path d="M 456 583 L 480 548 L 456 557 L 432 548 Z" fill="#FFFFFF" />
+
+  <path d="M 472 256 A 64 64 0 0 1 472 374" fill="none" stroke="#00F0FF" stroke-width="7" stroke-linecap="round" stroke-opacity="0.78" />
+  <path d="M 484 276 A 44 44 0 0 1 484 354" fill="none" stroke="#FFB800" stroke-width="5" stroke-linecap="round" stroke-opacity="0.88" />
+  <polygon points="456,292 478,315 456,338 434,315" fill="#FFB800" />
+  <polygon points="456,300 470,315 456,330 442,315" fill="#FFF7CC" />
+
+  <!-- Hero 3D Jezz-Atom -->
+  <circle cx="710" cy="342" r="168" fill="#02040B" fill-opacity="0.62" />
+  <g clip-path="url(#og-atom)">
+    <circle cx="690" cy="315" r="170" fill="url(#og-pearl)" />
+    <g transform="rotate(-26 690 315)" fill="url(#og-crimson)">
+      <path d="M 490 144 Q 690 178 890 144 L 890 212 Q 690 248 490 212 Z" />
+      <path d="M 490 274 Q 690 318 890 274 L 890 354 Q 690 398 490 354 Z" />
+      <path d="M 490 416 Q 690 456 890 416 L 890 492 Q 690 526 490 492 Z" />
+    </g>
+    <circle cx="690" cy="315" r="170" fill="url(#og-shade)" />
+    <path d="M 556 196 A 158 158 0 0 0 562 438" fill="none" stroke="#66F9FF" stroke-width="13" stroke-linecap="round" stroke-opacity="0.65" />
+    <ellipse cx="624" cy="222" rx="68" ry="34" transform="rotate(-32 624 222)" fill="url(#og-spec)" />
+    <ellipse cx="604" cy="204" rx="24" ry="10.5" transform="rotate(-32 604 204)" fill="#FFFFFF" fill-opacity="0.94" />
+  </g>
+</svg>

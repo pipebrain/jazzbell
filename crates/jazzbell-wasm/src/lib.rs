@@ -11,7 +11,7 @@ use jazzbell_extract::{BinaryFormat, DecodedBitmap, ExtractedWave, extract_from_
 #[cfg(target_arch = "wasm32")]
 use jazzbell_sim::Cell;
 #[cfg(target_arch = "wasm32")]
-use jazzbell_sim::planar::{TrimmedBeam, VECTOR_WALL_HALF_THICK};
+use jazzbell_sim::planar::TrimmedBeam;
 use jazzbell_sim::{Chamber, Orientation, PhysicsMode, SimEvent, SplitterMode};
 use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
@@ -1227,20 +1227,23 @@ impl JazzBellEngine {
                 });
             }
 
-            // 1.0-cell wide 90-degree zero-overlap OBB bulkheads matching 2-Way / Quad / Chaos
-            let wall_kind = if self.edition == VisualEdition::Modern {
-                8.0
-            } else {
-                12.0
-            };
-            for idx in 0..self.chamber.planar.player_walls.len() {
-                if let Some(tb) = self
-                    .chamber
-                    .planar
-                    .trimmed_wall_beam(idx, VECTOR_WALL_HALF_THICK)
-                {
-                    push_trimmed(&mut fg, tb, wall_kind, [1.0, 1.0, 1.0, 1.0]);
-                }
+            // Unified zero-overlap 2D CSG solid wall bulkhead mesh + anti-aliased mitered perimeter bevel
+            for tri in &self.chamber.planar.wall_tris {
+                let a = pt_ndc(tri[0]);
+                let b = pt_ndc(tri[1]);
+                let c = pt_ndc(tri[2]);
+                fg.push(GpuInstance {
+                    rect: [a[0], a[1], b[0], b[1]],
+                    color: [classic_fill, cols, rows, 1.0],
+                    extra: [14.0, 0.0, c[0], c[1]],
+                });
+            }
+            for rq in &self.chamber.planar.wall_rim_quads {
+                fg.push(GpuInstance {
+                    rect: [rq.a_outer[0], rq.a_outer[1], rq.b_outer[0], rq.b_outer[1]],
+                    color: [rq.b_inner[0], rq.b_inner[1], rq.a_inner[0], rq.a_inner[1]],
+                    extra: [15.0, classic_fill, rq.top_left_light, 0.0],
+                });
             }
         }
 

@@ -20,8 +20,9 @@ struct VertexOutput {
 fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput {
     let kind = i32(round(inst.extra.x));
 
-    // kind == 9: Arbitrary ear-clipped captured polygon triangle (A=rect.xy, B=rect.zw, C=extra.zw)
-    if (kind == 9) {
+    // kind == 9 (captured fill) or kind == 14 (unified 2D CSG solid wall mesh):
+    // Arbitrary Delaunay polygon triangle (A=rect.xy, B=rect.zw, C=extra.zw in NDC)
+    if (kind == 9 || kind == 14) {
         var p_ndc = inst.rect.xy;
         if (vid == 1u) {
             p_ndc = inst.rect.zw;
@@ -31,11 +32,35 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
         // vid 3..5 stay at A -> zero-area degenerate triangle discarded by hardware
         var out: VertexOutput;
         out.clip_pos = vec4<f32>(p_ndc.x, p_ndc.y, 0.0, 1.0);
-        // Continuous chamber grid coordinates so scanline fill is seamless across triangle edges
+        // Continuous chamber grid coordinates so panel/scanline fill is seamless across triangle edges
         out.uv = vec2<f32>(
             (p_ndc.x + 1.0) * 0.5 * inst.color.y,
             (1.0 - p_ndc.y) * 0.5 * inst.color.z,
         );
+        out.color = inst.color;
+        out.extra = inst.extra;
+        return out;
+    }
+
+    // kind == 15: Mitered inward perimeter bevel/rim quad along unified 2D CSG wall contours
+    // (a_outer=rect.xy, b_outer=rect.zw, b_inner=color.xy, a_inner=color.zw in grid coordinates)
+    if (kind == 15) {
+        var grid_p = inst.rect.xy;
+        var v_coord = 0.0;
+        if (vid == 1u) {
+            grid_p = inst.rect.zw;
+            v_coord = 0.0;
+        } else if (vid == 2u || vid == 4u) {
+            grid_p = inst.color.xy;
+            v_coord = 1.0;
+        } else if (vid == 5u) {
+            grid_p = inst.color.zw;
+            v_coord = 1.0;
+        }
+        let ndc_p = vec2<f32>(-1.0 + grid_p.x * (2.0 / 28.0), 1.0 - grid_p.y * (2.0 / 20.0));
+        var out: VertexOutput;
+        out.clip_pos = vec4<f32>(ndc_p.x, ndc_p.y, 0.0, 1.0);
+        out.uv = vec2<f32>(0.0, v_coord);
         out.color = inst.color;
         out.extra = inst.extra;
         return out;
@@ -112,6 +137,42 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // 10: Pixel-art / Original extracted DIB sprite atlas tile
     if (kind == 10) {
         return atlas_sample * in.color;
+    }
+
+    // 14: Unified 2D CSG solid wall bulkhead mesh (zero overlap at any angle!)
+    if (kind == 14) {
+        let u_cell = in.uv.x - floor(in.uv.x);
+        let v_cell = in.uv.y - floor(in.uv.y);
+        if (in.color.x > 0.5) {
+            var col = vec3<f32>(0.753, 0.753, 0.753);
+            if (v_cell < 0.12 || u_cell < 0.12) {
+                col = vec3<f32>(0.96, 0.96, 0.96);
+            } else if (v_cell > 0.88 || u_cell > 0.88) {
+                col = vec3<f32>(0.52, 0.52, 0.54);
+            }
+            return vec4<f32>(col, 1.0);
+        }
+        let bevel_tl = (1.0 - u_cell) * 0.35 + (1.0 - v_cell) * 0.35;
+        let edge = min(min(u_cell, 1.0 - u_cell), min(v_cell, 1.0 - v_cell));
+        let rim = 1.0 - smoothstep(0.0, 0.12, edge);
+        let core = vec3<f32>(0.09, 0.28, 0.44) + vec3<f32>(0.08, 0.24, 0.34) * bevel_tl;
+        let lit = mix(core, vec3<f32>(0.22, 0.78, 0.96), rim * 0.55);
+        return vec4<f32>(lit, 1.0);
+    }
+
+    // 15: Anti-aliased mitered perimeter bevel/rim along unified 2D CSG wall contours
+    if (kind == 15) {
+        let outer_aa = smoothstep(0.0, side_fw, in.uv.y + side_fw * 0.5);
+        let tl = in.extra.z;
+        if (in.extra.y > 0.5) {
+            let c_hi = vec3<f32>(0.99, 0.99, 0.99);
+            let c_lo = vec3<f32>(0.45, 0.45, 0.48);
+            let bevel_col = select(c_lo, c_hi, tl >= 0.48);
+            return vec4<f32>(bevel_col, outer_aa * (1.0 - smoothstep(0.75, 1.0, in.uv.y)));
+        }
+        let fade = 1.0 - smoothstep(0.18, 1.0, in.uv.y);
+        let rim_col = mix(vec3<f32>(0.18, 0.66, 0.90), vec3<f32>(0.48, 0.96, 1.0), tl);
+        return vec4<f32>(rim_col, outer_aa * fade * 0.88);
     }
 
     // 9: Seamless triangulated captured polygon fill

@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.9"
+version = "0.0.10"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/pipebrain/jazzbell"
@@ -16,6 +16,8 @@ repository = "https://github.com/pipebrain/jazzbell"
 [workspace.dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"] }
 console_error_panic_hook = "0.1.7"
+i_overlay = "9.2.1"
+i_triangle = "0.52.1"
 js-sys = "0.3.107"
 rapier2d = "0.36.1"
 resvg = { version = "0.51.0", default-features = false }

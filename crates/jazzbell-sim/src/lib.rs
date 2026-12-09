@@ -6,10 +6,7 @@ pub mod planar;
 
 use std::collections::VecDeque;
 
-use planar::{
-    PlanarArena, Pt, VECTOR_WALL_HALF_THICK, dist_and_closest_on_obb,
-    reflect_circle_against_segments,
-};
+use planar::{PlanarArena, Pt, dist_and_closest_on_obb, shape_net_area};
 use rapier2d::dynamics::{CoefficientCombineRule, RigidBodyBuilder, RigidBodyHandle};
 use rapier2d::geometry::{ColliderBuilder, ColliderHandle};
 use rapier2d::math::Vector;
@@ -439,32 +436,31 @@ impl Chamber {
         }
 
         if use_planar {
-            // Exact 90-degree oriented cuboid colliders for every flush-trimmed sloped wall segment!
-            for idx in 0..self.planar.player_walls.len() {
-                let Some(tb) = self.planar.trimmed_wall_beam(idx, VECTOR_WALL_HALF_THICK) else {
-                    continue;
-                };
-                let dx = tb.end_mid[0] - tb.start_mid[0];
-                let dy = tb.end_mid[1] - tb.start_mid[1];
-                let len = dx.hypot(dy);
-                if len <= 1e-4 {
-                    continue;
+            // Closed watertight 2D polygon boundary polylines for every active CSG chamber & floating island!
+            if !self.planar.wall_shapes.is_empty() {
+                for shape in &self.planar.active_shapes {
+                    for contour in shape {
+                        let n = contour.len();
+                        if n < 3 {
+                            continue;
+                        }
+                        let verts: Vec<Vector> =
+                            contour.iter().map(|p| Vector::new(p[0], p[1])).collect();
+                        let indices: Vec<[u32; 2]> =
+                            (0..n).map(|i| [i as u32, ((i + 1) % n) as u32]).collect();
+                        let col = ColliderBuilder::polyline(verts, Some(indices))
+                            .restitution(1.0)
+                            .friction(0.0)
+                            .restitution_combine_rule(CoefficientCombineRule::Max)
+                            .friction_combine_rule(CoefficientCombineRule::Min);
+                        let handle = rs.world.colliders.insert_with_parent(
+                            col,
+                            rs.wall_body,
+                            &mut rs.world.bodies,
+                        );
+                        rs.wall_colliders.push(handle);
+                    }
                 }
-                let cx = 0.5 * (tb.start_mid[0] + tb.end_mid[0]);
-                let cy = 0.5 * (tb.start_mid[1] + tb.end_mid[1]);
-                let angle = dy.atan2(dx);
-                let col = ColliderBuilder::cuboid(len * 0.5, VECTOR_WALL_HALF_THICK)
-                    .translation(Vector::new(cx, cy))
-                    .rotation(angle)
-                    .restitution(1.0)
-                    .friction(0.0)
-                    .restitution_combine_rule(CoefficientCombineRule::Max)
-                    .friction_combine_rule(CoefficientCombineRule::Min);
-                let handle =
-                    rs.world
-                        .colliders
-                        .insert_with_parent(col, rs.wall_body, &mut rs.world.bodies);
-                rs.wall_colliders.push(handle);
             }
             return;
         }
@@ -690,13 +686,7 @@ impl Chamber {
             let mut pos = [atom.x + atom.vx * dt, atom.y + atom.vy * dt];
             let mut vel = [atom.vx, atom.vy];
 
-            let bounced = reflect_circle_against_segments(
-                &mut pos,
-                &mut vel,
-                atom.radius,
-                &self.planar.border_walls,
-                &self.planar.player_walls,
-            );
+            let bounced = self.planar.reflect_atom(&mut pos, &mut vel, atom.radius);
             atom.x = pos[0].clamp(atom.radius, self.cols as f32 - atom.radius);
             atom.y = pos[1].clamp(atom.radius, self.rows as f32 - atom.radius);
             atom.vx = vel[0];
@@ -730,6 +720,8 @@ impl Chamber {
 
         let ray_speed = 24.0;
         let mut anchored_any = false;
+        let mut newly_captured_area = 0.0f32;
+        let atom_pts: Vec<Pt> = self.atoms.iter().map(|a| [a.x, a.y]).collect();
         let mut idx = 0;
 
         while idx < self.planar.active_rays.len() {
@@ -770,15 +762,17 @@ impl Chamber {
             if self.planar.active_rays[idx].current_len >= self.planar.active_rays[idx].anchor_len {
                 let ray = self.planar.active_rays.remove(idx);
                 let seg_len = ray.anchor_len.round().max(1.0) as usize;
-                self.planar.insert_or_merge_wall(ray.origin, ray.target_hit);
+                newly_captured_area += self.planar.anchor_ray_and_recompute(&ray, &atom_pts);
                 self.score += (seg_len as u32) * 15;
                 self.push_trace(format!(
-                    "planar_anchor origin=({:.2},{:.2}) hit=({:.2},{:.2}) walls={}",
+                    "csg_anchor origin=({:.2},{:.2}) hit=({:.2},{:.2}) active_shapes={} wall_shapes={} cap_shapes={}",
                     ray.origin[0],
                     ray.origin[1],
                     ray.target_hit[0],
                     ray.target_hit[1],
-                    self.planar.player_walls.len()
+                    self.planar.active_shapes.len(),
+                    self.planar.wall_shapes.len(),
+                    self.planar.captured_shapes.len()
                 ));
                 events.push(SimEvent::WallAnchored {
                     cells_sealed: seg_len,
@@ -791,24 +785,17 @@ impl Chamber {
         }
 
         if anchored_any {
-            let atom_pts: Vec<Pt> = self.atoms.iter().map(|a| [a.x, a.y]).collect();
-            let newly_captured_area = self.planar.recompute_captured_regions(&atom_pts);
             if self.physics_mode == PhysicsMode::RapierChaos {
                 self.sync_rapier_wall_colliders();
             }
 
             let ratio = self.planar.cleared_ratio;
-            let total_holes: usize = self
-                .planar
-                .captured_faces
-                .iter()
-                .map(|f| f.holes.len())
-                .sum();
             self.push_trace(format!(
-                "planar_recompute newly_area={newly_captured_area:.2} ratio={ratio:.4} walls={} cap_faces={} holes={} tris={}",
-                self.planar.player_walls.len(),
-                self.planar.captured_faces.len(),
-                total_holes,
+                "csg_recompute newly_area={newly_captured_area:.2} ratio={ratio:.4} active={} walls={} cap={} wall_tris={} cap_tris={}",
+                self.planar.active_shapes.len(),
+                self.planar.wall_shapes.len(),
+                self.planar.captured_shapes.len(),
+                self.planar.wall_tris.len(),
                 self.planar.captured_tris.len()
             ));
             let newly_cells_equiv = newly_captured_area.round() as usize;
@@ -1293,10 +1280,7 @@ impl Chamber {
     }
 
     pub fn is_point_captured_planar(&self, x: f32, y: f32) -> bool {
-        self.planar
-            .captured_faces
-            .iter()
-            .any(|face| face.contains_point([x, y]))
+        self.planar.is_point_in_captured_space([x, y])
     }
 
     /// Exports a self-contained JSON diagnostic memory dump & simulation trace ring buffer
@@ -1311,6 +1295,23 @@ impl Chamber {
         fn fmt_ring(ring: &[Pt]) -> String {
             let pts: Vec<String> = ring.iter().map(|&p| fmt_pt(p)).collect();
             format!("[{}]", pts.join(", "))
+        }
+        fn fmt_shapes(shapes: &[planar::PolyShape]) -> String {
+            let list: Vec<String> = shapes
+                .iter()
+                .map(|shape| {
+                    let outer = shape.first().map_or("[]".to_string(), |r| fmt_ring(r));
+                    let holes: Vec<String> = shape.iter().skip(1).map(|h| fmt_ring(h)).collect();
+                    format!(
+                        "      {{\"net_area\": {:.4}, \"hole_count\": {}, \"outer\": {}, \"holes\": [{}]}}",
+                        shape_net_area(shape),
+                        holes.len(),
+                        outer,
+                        holes.join(", ")
+                    )
+                })
+                .collect();
+            list.join(",\n")
         }
 
         let ratio = self.cleared_ratio();
@@ -1327,43 +1328,20 @@ impl Chamber {
             })
             .collect();
 
-        let walls_json: Vec<String> = self
-            .planar
-            .player_walls
-            .iter()
-            .map(|w| format!("      {{\"a\": {}, \"b\": {}}}", fmt_pt(w.a), fmt_pt(w.b)))
-            .collect();
-
         let rays_json: Vec<String> = self
             .planar
             .active_rays
             .iter()
             .map(|r| {
                 format!(
-                    "      {{\"origin\": {}, \"dir\": {}, \"side\": {}, \"current_len\": {:.4}, \"anchor_len\": {:.4}, \"max_len\": {:.4}, \"target_hit\": {}}}",
+                    "      {{\"origin\": {}, \"dir\": {}, \"side\": {}, \"current_len\": {:.4}, \"anchor_len\": {:.4}, \"hit_dist\": {:.4}, \"target_hit\": {}}}",
                     fmt_pt(r.origin),
                     fmt_pt(r.dir),
                     r.side,
                     r.current_len,
                     r.anchor_len,
-                    r.max_len,
+                    r.hit_dist,
                     fmt_pt(r.target_hit)
-                )
-            })
-            .collect();
-
-        let cap_faces_json: Vec<String> = self
-            .planar
-            .captured_faces
-            .iter()
-            .map(|f| {
-                let holes_str: Vec<String> = f.holes.iter().map(|h| fmt_ring(h)).collect();
-                format!(
-                    "      {{\"net_area\": {:.4}, \"hole_count\": {}, \"outer\": {}, \"holes\": [{}]}}",
-                    f.net_area,
-                    f.holes.len(),
-                    fmt_ring(&f.outer),
-                    holes_str.join(", ")
                 )
             })
             .collect();
@@ -1389,7 +1367,7 @@ impl Chamber {
             .collect();
 
         format!(
-            "{{\n  \"engine_version\": \"{}\",\n  \"edition\": \"{}\",\n  \"gpu_backend\": \"{}\",\n  \"sim_tick\": {},\n  \"chamber\": {{\n    \"cols\": {},\n    \"rows\": {},\n    \"level\": {},\n    \"lives\": {},\n    \"score\": {},\n    \"time_remaining\": {:.3},\n    \"paused\": {},\n    \"level_cleared\": {},\n    \"game_over\": {},\n    \"splitter_mode\": \"{:?}\",\n    \"orientation\": \"{:?}\",\n    \"aim_angle_deg\": {:.2},\n    \"physics_mode\": \"{:?}\",\n    \"vortex_enabled\": {},\n    \"cleared_ratio\": {:.6},\n    \"cleared_percent\": {}\n  }},\n  \"atoms\": [\n{}\n  ],\n  \"planar\": {{\n    \"player_wall_count\": {},\n    \"captured_face_count\": {},\n    \"captured_triangle_count\": {},\n    \"player_walls\": [\n{}\n    ],\n    \"active_rays\": [\n{}\n    ],\n    \"captured_faces\": [\n{}\n    ]\n  }},\n  \"grid_ascii\": [\n{}\n  ],\n  \"trace_events\": [\n{}\n  ]\n}}",
+            "{{\n  \"engine_version\": \"{}\",\n  \"edition\": \"{}\",\n  \"gpu_backend\": \"{}\",\n  \"sim_tick\": {},\n  \"chamber\": {{\n    \"cols\": {},\n    \"rows\": {},\n    \"level\": {},\n    \"lives\": {},\n    \"score\": {},\n    \"time_remaining\": {:.3},\n    \"paused\": {},\n    \"level_cleared\": {},\n    \"game_over\": {},\n    \"splitter_mode\": \"{:?}\",\n    \"orientation\": \"{:?}\",\n    \"aim_angle_deg\": {:.2},\n    \"physics_mode\": \"{:?}\",\n    \"vortex_enabled\": {},\n    \"cleared_ratio\": {:.6},\n    \"cleared_percent\": {}\n  }},\n  \"atoms\": [\n{}\n  ],\n  \"planar_csg\": {{\n    \"active_shape_count\": {},\n    \"wall_shape_count\": {},\n    \"captured_shape_count\": {},\n    \"wall_triangle_count\": {},\n    \"captured_triangle_count\": {},\n    \"active_shapes\": [\n{}\n    ],\n    \"wall_shapes\": [\n{}\n    ],\n    \"captured_shapes\": [\n{}\n    ],\n    \"active_rays\": [\n{}\n    ]\n  }},\n  \"grid_ascii\": [\n{}\n  ],\n  \"trace_events\": [\n{}\n  ]\n}}",
             env!("CARGO_PKG_VERSION"),
             esc(edition),
             esc(gpu_backend),
@@ -1411,12 +1389,15 @@ impl Chamber {
             ratio,
             pct,
             atoms_json.join(",\n"),
-            self.planar.player_walls.len(),
-            self.planar.captured_faces.len(),
+            self.planar.active_shapes.len(),
+            self.planar.wall_shapes.len(),
+            self.planar.captured_shapes.len(),
+            self.planar.wall_tris.len(),
             self.planar.captured_tris.len(),
-            walls_json.join(",\n"),
+            fmt_shapes(&self.planar.active_shapes),
+            fmt_shapes(&self.planar.wall_shapes),
+            fmt_shapes(&self.planar.captured_shapes),
             rays_json.join(",\n"),
-            cap_faces_json.join(",\n"),
             grid_rows.join(",\n"),
             trace_json.join(",\n"),
         )
@@ -1552,32 +1533,27 @@ mod tests {
             !diag.is_point_captured_planar(20.0, 14.0),
             "Bottom-right active polygon should remain open"
         );
-        let expected_ratio = 50.0 / 560.0;
+        // In True 2D Thick-Polygon CSG, a 1.0-cell `╱` wall centered on `x + y = 10.0` carves out
+        // `x + y <= 10.0 + 1/√2` from active space (`0.5 * 10.7071^2 = 57.3223` cells^2 of Wall + Captured)!
+        let expected_ratio = 0.5 * (10.0 + std::f32::consts::FRAC_1_SQRT_2).powi(2) / 560.0;
         assert!(
             (diag.cleared_ratio() - expected_ratio).abs() < 0.005,
-            "Expected exact Shoelace triangle ratio ~{expected_ratio:.4}, got {:.4}",
+            "Expected exact 2D CSG cleared ratio ~{expected_ratio:.4}, got {:.4}",
             diag.cleared_ratio()
         );
-        assert_eq!(
-            diag.planar.captured_tris.len(),
-            1,
-            "Captured right triangle should triangulate into 1 exact triangle"
+        assert!(
+            !diag.planar.captured_tris.is_empty() && !diag.planar.wall_tris.is_empty(),
+            "Captured triangle and unified 2D wall mesh should both be triangulated"
         );
 
-        // 2. Arbitrary 27-degree FreeAngle cut + true mirror reflection off a 45-deg sloped wall:
-        // An atom moving due West (-10, 0) hitting a `╱` wall (normal (+1/√2, +1/√2)) reflects due South (0, +10)!
+        // 2. True mirror reflection off the 45-deg sloped CSG active boundary (`x + y = 10.7071`):
+        // An atom moving due West (-10, 0) hitting the `╱` inner face reflects due South (0, +10)!
         let mut pos = [5.60f32, 5.60f32];
         let mut vel = [-10.0f32, 0.0f32];
-        let bounced = reflect_circle_against_segments(
-            &mut pos,
-            &mut vel,
-            0.44,
-            &diag.planar.border_walls,
-            &diag.planar.player_walls,
-        );
+        let bounced = diag.planar.reflect_atom(&mut pos, &mut vel, 0.44);
         assert!(
             bounced,
-            "Atom should collide with smooth 45-degree capsule segment"
+            "Atom should collide with 45-degree 2D CSG active boundary"
         );
         assert!(
             vel[0].abs() < 0.2 && (vel[1] - 10.0).abs() < 0.2,

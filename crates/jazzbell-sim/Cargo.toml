@@ -7,4 +7,6 @@ repository.workspace = true
 description = "Deterministic Jezz-chamber simulation and pluggable Classic1992 / ModernArcade physics engines"
 
 [dependencies]
+i_overlay.workspace = true
+i_triangle.workspace = true
 rapier2d.workspace = true

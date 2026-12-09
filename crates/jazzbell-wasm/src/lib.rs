@@ -808,6 +808,13 @@ impl JazzBellEngine {
         self.imported_summary.clone()
     }
 
+    /// Exports a full deterministic JSON memory snapshot and recent simulation trace log.
+    pub fn export_debug_trace_json(&self) -> String {
+        let edition = self.game_mode();
+        let backend = self.backend_name();
+        self.chamber.export_debug_trace_json(&edition, &backend)
+    }
+
     pub fn level(&self) -> u32 {
         self.chamber.level
     }

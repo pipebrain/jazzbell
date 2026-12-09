@@ -7,7 +7,7 @@ pub mod planar;
 use std::collections::VecDeque;
 
 use planar::{
-    PlanarArena, Pt, VECTOR_WALL_HALF_THICK, dist_and_closest_on_obb, point_in_polygon,
+    PlanarArena, Pt, VECTOR_WALL_HALF_THICK, dist_and_closest_on_obb,
     reflect_circle_against_segments,
 };
 use rapier2d::dynamics::{CoefficientCombineRule, RigidBodyBuilder, RigidBodyHandle};
@@ -178,6 +178,8 @@ struct RapierState {
     wall_body: RigidBodyHandle,
 }
 
+const MAX_TRACE_ENTRIES: usize = 96;
+
 pub struct Chamber {
     pub cols: usize,
     pub rows: usize,
@@ -198,6 +200,8 @@ pub struct Chamber {
     pub paused: bool,
     pub level_cleared: bool,
     pub game_over: bool,
+    pub sim_tick: u64,
+    pub trace_log: VecDeque<String>,
     rng_state: u64,
     rapier: Option<RapierState>,
 }
@@ -223,11 +227,21 @@ impl Chamber {
             paused: false,
             level_cleared: false,
             game_over: false,
+            sim_tick: 0,
+            trace_log: VecDeque::with_capacity(MAX_TRACE_ENTRIES),
             rng_state: 0x9E37_79B9_7F4A_7C15 ^ (level as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
             rapier: None,
         };
         chamber.start_level(level.max(1));
         chamber
+    }
+
+    pub fn push_trace(&mut self, msg: String) {
+        if self.trace_log.len() >= MAX_TRACE_ENTRIES {
+            self.trace_log.pop_front();
+        }
+        self.trace_log
+            .push_back(format!("t={} {}", self.sim_tick, msg));
     }
 
     fn next_rand_f32(&mut self) -> f32 {
@@ -258,6 +272,7 @@ impl Chamber {
         let was_planar = self.splitter_mode.uses_planar_vector();
         let now_planar = mode.uses_planar_vector();
         self.splitter_mode = mode;
+        self.push_trace(format!("set_splitter mode={mode:?}"));
         if was_planar != now_planar {
             // Reset board geometry cleanly when switching between grid tiles and continuous vector polygons
             self.start_level(self.level);
@@ -277,6 +292,10 @@ impl Chamber {
         let atom_count = (self.level as usize + 1).min(50);
         self.lives = atom_count as u32;
         self.time_remaining = 95.0 + (self.level as f32) * 25.0;
+        self.push_trace(format!(
+            "start_level level={} splitter={:?} physics={:?} atoms={}",
+            self.level, self.splitter_mode, self.physics_mode, atom_count
+        ));
 
         let base_speed = 9.2;
         for i in 0..atom_count {
@@ -531,7 +550,17 @@ impl Chamber {
 
         if self.splitter_mode.uses_planar_vector() {
             let angle = self.active_vector_angle_rad();
+            let snapped = self.planar.resolve_launch_origin([gx, gy], angle);
             if self.planar.fire_sloped_wall([gx, gy], angle) {
+                if let Some(sp) = snapped {
+                    self.push_trace(format!(
+                        "fire_planar raw=({gx:.2},{gy:.2}) snapped=({:.2},{:.2}) deg={:.1} rays={}",
+                        sp[0],
+                        sp[1],
+                        angle.to_degrees(),
+                        self.planar.active_rays.len()
+                    ));
+                }
                 let col = (gx.floor().max(0.0) as usize).min(self.cols - 1);
                 let row = (gy.floor().max(0.0) as usize).min(self.rows - 1);
                 events.push(SimEvent::WallStarted {
@@ -597,6 +626,12 @@ impl Chamber {
         }
 
         if !self.rays.is_empty() {
+            self.push_trace(format!(
+                "fire_grid cell=({col},{row}) orient={:?} mode={:?} rays={}",
+                self.orientation,
+                self.splitter_mode,
+                self.rays.len()
+            ));
             events.push(SimEvent::WallStarted {
                 col,
                 row,
@@ -611,6 +646,7 @@ impl Chamber {
         if self.paused || self.game_over || self.level_cleared {
             return events;
         }
+        self.sim_tick += 1;
 
         let clamped_dt = dt.clamp(0.0, 0.05);
         let prev_time = self.time_remaining;
@@ -715,10 +751,15 @@ impl Chamber {
                 if self.lives > 0 {
                     self.lives -= 1;
                 }
+                self.push_trace(format!(
+                    "planar_shatter at=({hx:.2},{hy:.2}) lives_left={}",
+                    self.lives
+                ));
                 events.push(SimEvent::WallShattered { x: hx, y: hy });
                 if self.lives == 0 {
                     self.planar.active_rays.clear();
                     self.game_over = true;
+                    self.push_trace(format!("game_over score={}", self.score));
                     events.push(SimEvent::GameOver);
                     return;
                 }
@@ -731,6 +772,14 @@ impl Chamber {
                 let seg_len = ray.anchor_len.round().max(1.0) as usize;
                 self.planar.insert_or_merge_wall(ray.origin, ray.target_hit);
                 self.score += (seg_len as u32) * 15;
+                self.push_trace(format!(
+                    "planar_anchor origin=({:.2},{:.2}) hit=({:.2},{:.2}) walls={}",
+                    ray.origin[0],
+                    ray.origin[1],
+                    ray.target_hit[0],
+                    ray.target_hit[1],
+                    self.planar.player_walls.len()
+                ));
                 events.push(SimEvent::WallAnchored {
                     cells_sealed: seg_len,
                 });
@@ -749,6 +798,19 @@ impl Chamber {
             }
 
             let ratio = self.planar.cleared_ratio;
+            let total_holes: usize = self
+                .planar
+                .captured_faces
+                .iter()
+                .map(|f| f.holes.len())
+                .sum();
+            self.push_trace(format!(
+                "planar_recompute newly_area={newly_captured_area:.2} ratio={ratio:.4} walls={} cap_faces={} holes={} tris={}",
+                self.planar.player_walls.len(),
+                self.planar.captured_faces.len(),
+                total_holes,
+                self.planar.captured_tris.len()
+            ));
             let newly_cells_equiv = newly_captured_area.round() as usize;
             if newly_cells_equiv > 0 {
                 self.score += (newly_cells_equiv as u32) * 50;
@@ -766,6 +828,10 @@ impl Chamber {
                     + self.lives * 500
                     + time_bonus;
                 self.score += bonus;
+                self.push_trace(format!(
+                    "level_cleared level={} ratio={ratio:.4} score={}",
+                    self.level, self.score
+                ));
                 events.push(SimEvent::LevelCleared {
                     level: self.level,
                     score_bonus: bonus,
@@ -1030,6 +1096,9 @@ impl Chamber {
                 self.sync_rapier_wall_colliders();
             }
             let ratio = self.cleared_ratio();
+            self.push_trace(format!(
+                "grid_recompute newly={newly_captured} ratio={ratio:.4}"
+            ));
             if newly_captured > 0 {
                 self.score += (newly_captured as u32) * 50;
                 events.push(SimEvent::AreaCaptured {
@@ -1225,9 +1294,132 @@ impl Chamber {
 
     pub fn is_point_captured_planar(&self, x: f32, y: f32) -> bool {
         self.planar
-            .captured_polys
+            .captured_faces
             .iter()
-            .any(|poly| point_in_polygon([x, y], poly))
+            .any(|face| face.contains_point([x, y]))
+    }
+
+    /// Exports a self-contained JSON diagnostic memory dump & simulation trace ring buffer
+    /// for reproducing exact board states in unit tests.
+    pub fn export_debug_trace_json(&self, edition: &str, gpu_backend: &str) -> String {
+        fn esc(s: &str) -> String {
+            s.replace('\\', "\\\\").replace('"', "\\\"")
+        }
+        fn fmt_pt(p: Pt) -> String {
+            format!("[{:.4}, {:.4}]", p[0], p[1])
+        }
+        fn fmt_ring(ring: &[Pt]) -> String {
+            let pts: Vec<String> = ring.iter().map(|&p| fmt_pt(p)).collect();
+            format!("[{}]", pts.join(", "))
+        }
+
+        let ratio = self.cleared_ratio();
+        let pct = (ratio * 100.0).floor() as u32;
+
+        let atoms_json: Vec<String> = self
+            .atoms
+            .iter()
+            .map(|a| {
+                format!(
+                    "    {{\"x\": {:.4}, \"y\": {:.4}, \"vx\": {:.4}, \"vy\": {:.4}, \"radius\": {:.3}, \"mass_scale\": {:.2}}}",
+                    a.x, a.y, a.vx, a.vy, a.radius, a.mass_scale
+                )
+            })
+            .collect();
+
+        let walls_json: Vec<String> = self
+            .planar
+            .player_walls
+            .iter()
+            .map(|w| format!("      {{\"a\": {}, \"b\": {}}}", fmt_pt(w.a), fmt_pt(w.b)))
+            .collect();
+
+        let rays_json: Vec<String> = self
+            .planar
+            .active_rays
+            .iter()
+            .map(|r| {
+                format!(
+                    "      {{\"origin\": {}, \"dir\": {}, \"side\": {}, \"current_len\": {:.4}, \"anchor_len\": {:.4}, \"max_len\": {:.4}, \"target_hit\": {}}}",
+                    fmt_pt(r.origin),
+                    fmt_pt(r.dir),
+                    r.side,
+                    r.current_len,
+                    r.anchor_len,
+                    r.max_len,
+                    fmt_pt(r.target_hit)
+                )
+            })
+            .collect();
+
+        let cap_faces_json: Vec<String> = self
+            .planar
+            .captured_faces
+            .iter()
+            .map(|f| {
+                let holes_str: Vec<String> = f.holes.iter().map(|h| fmt_ring(h)).collect();
+                format!(
+                    "      {{\"net_area\": {:.4}, \"hole_count\": {}, \"outer\": {}, \"holes\": [{}]}}",
+                    f.net_area,
+                    f.holes.len(),
+                    fmt_ring(&f.outer),
+                    holes_str.join(", ")
+                )
+            })
+            .collect();
+
+        let mut grid_rows = Vec::with_capacity(self.rows);
+        for r in 0..self.rows {
+            let mut line = String::with_capacity(self.cols);
+            for c in 0..self.cols {
+                let ch = match self.cell(c, r) {
+                    Cell::Active => '.',
+                    Cell::Wall => '#',
+                    Cell::Captured => 'X',
+                };
+                line.push(ch);
+            }
+            grid_rows.push(format!("    \"{}\"", line));
+        }
+
+        let trace_json: Vec<String> = self
+            .trace_log
+            .iter()
+            .map(|entry| format!("    \"{}\"", esc(entry)))
+            .collect();
+
+        format!(
+            "{{\n  \"engine_version\": \"{}\",\n  \"edition\": \"{}\",\n  \"gpu_backend\": \"{}\",\n  \"sim_tick\": {},\n  \"chamber\": {{\n    \"cols\": {},\n    \"rows\": {},\n    \"level\": {},\n    \"lives\": {},\n    \"score\": {},\n    \"time_remaining\": {:.3},\n    \"paused\": {},\n    \"level_cleared\": {},\n    \"game_over\": {},\n    \"splitter_mode\": \"{:?}\",\n    \"orientation\": \"{:?}\",\n    \"aim_angle_deg\": {:.2},\n    \"physics_mode\": \"{:?}\",\n    \"vortex_enabled\": {},\n    \"cleared_ratio\": {:.6},\n    \"cleared_percent\": {}\n  }},\n  \"atoms\": [\n{}\n  ],\n  \"planar\": {{\n    \"player_wall_count\": {},\n    \"captured_face_count\": {},\n    \"captured_triangle_count\": {},\n    \"player_walls\": [\n{}\n    ],\n    \"active_rays\": [\n{}\n    ],\n    \"captured_faces\": [\n{}\n    ]\n  }},\n  \"grid_ascii\": [\n{}\n  ],\n  \"trace_events\": [\n{}\n  ]\n}}",
+            env!("CARGO_PKG_VERSION"),
+            esc(edition),
+            esc(gpu_backend),
+            self.sim_tick,
+            self.cols,
+            self.rows,
+            self.level,
+            self.lives,
+            self.score,
+            self.time_remaining,
+            self.paused,
+            self.level_cleared,
+            self.game_over,
+            self.splitter_mode,
+            self.orientation,
+            self.active_vector_angle_rad().to_degrees(),
+            self.physics_mode,
+            self.vortex_enabled,
+            ratio,
+            pct,
+            atoms_json.join(",\n"),
+            self.planar.player_walls.len(),
+            self.planar.captured_faces.len(),
+            self.planar.captured_tris.len(),
+            walls_json.join(",\n"),
+            rays_json.join(",\n"),
+            cap_faces_json.join(",\n"),
+            grid_rows.join(",\n"),
+            trace_json.join(",\n"),
+        )
     }
 }
 

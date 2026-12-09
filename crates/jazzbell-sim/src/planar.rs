@@ -54,13 +54,29 @@ impl VectorRay {
     }
 }
 
+/// A bounded 2D planar face whose outer boundary (`signed_area > 0`) may enclose
+/// zero or more disconnected floating island hole rings (`signed_area < 0`).
+#[derive(Debug, Clone)]
+pub struct PlanarFace {
+    pub outer: Vec<Pt>,
+    pub holes: Vec<Vec<Pt>>,
+    pub net_area: f32,
+}
+
+impl PlanarFace {
+    #[inline]
+    pub fn contains_point(&self, p: Pt) -> bool {
+        point_in_polygon(p, &self.outer) && !self.holes.iter().any(|h| point_in_polygon(p, h))
+    }
+}
+
 pub struct PlanarArena {
     pub width: f32,
     pub height: f32,
     pub border_walls: [WallSeg; 4],
     pub player_walls: Vec<WallSeg>,
     pub active_rays: Vec<VectorRay>,
-    pub captured_polys: Vec<Vec<Pt>>,
+    pub captured_faces: Vec<PlanarFace>,
     pub captured_tris: Vec<[Pt; 3]>,
     pub cleared_ratio: f32,
 }
@@ -91,7 +107,7 @@ impl PlanarArena {
             border_walls,
             player_walls: Vec::new(),
             active_rays: Vec::new(),
-            captured_polys: Vec::new(),
+            captured_faces: Vec::new(),
             captured_tris: Vec::new(),
             cleared_ratio: 0.0,
         }
@@ -100,7 +116,7 @@ impl PlanarArena {
     pub fn reset(&mut self) {
         self.player_walls.clear();
         self.active_rays.clear();
-        self.captured_polys.clear();
+        self.captured_faces.clear();
         self.captured_tris.clear();
         self.cleared_ratio = 0.0;
     }
@@ -122,8 +138,8 @@ impl PlanarArena {
         {
             return false;
         }
-        for poly in &self.captured_polys {
-            if point_in_polygon(p, poly) {
+        for face in &self.captured_faces {
+            if face.contains_point(p) {
                 return false;
             }
         }
@@ -149,8 +165,8 @@ impl PlanarArena {
         {
             return None;
         }
-        for poly in &self.captured_polys {
-            if point_in_polygon(raw, poly) {
+        for face in &self.captured_faces {
+            if face.contains_point(raw) {
                 return None;
             }
         }
@@ -220,8 +236,8 @@ impl PlanarArena {
         {
             return None;
         }
-        for poly in &self.captured_polys {
-            if point_in_polygon(p, poly) {
+        for face in &self.captured_faces {
+            if face.contains_point(p) {
                 return None;
             }
         }
@@ -574,56 +590,56 @@ impl PlanarArena {
             return 0.0;
         }
 
-        let partition_faces = |face_list: Vec<Vec<Pt>>| -> (f32, Vec<Vec<Pt>>, Vec<Vec<Pt>>) {
-            let mut active_area = 0.0f32;
-            let mut active_polys = Vec::new();
-            let mut captured_polys = Vec::new();
-            for poly in face_list {
-                let area = polygon_signed_area(&poly).abs();
-                if area < 0.01 {
-                    continue;
+        let partition_faces =
+            |face_list: Vec<PlanarFace>| -> (f32, Vec<PlanarFace>, Vec<PlanarFace>) {
+                let mut active_area = 0.0f32;
+                let mut active_faces = Vec::new();
+                let mut captured_faces = Vec::new();
+                for face in face_list {
+                    if face.net_area < 0.01 {
+                        continue;
+                    }
+                    let has_atom = atom_positions.iter().any(|&ap| face.contains_point(ap));
+                    if has_atom {
+                        active_area += face.net_area;
+                        active_faces.push(face);
+                    } else {
+                        captured_faces.push(face);
+                    }
                 }
-                let has_atom = atom_positions.iter().any(|&ap| point_in_polygon(ap, &poly));
-                if has_atom {
-                    active_area += area;
-                    active_polys.push(poly);
-                } else {
-                    captured_polys.push(poly);
-                }
-            }
-            (active_area, active_polys, captured_polys)
-        };
+                (active_area, active_faces, captured_faces)
+            };
 
-        let (mut active_area, active_polys, mut new_captured_polys) = partition_faces(faces);
+        let (mut active_area, active_faces, mut new_captured_faces) = partition_faces(faces);
 
-        // Dissolve any player-wall sub-segment that no longer borders an active polygon
-        // (i.e. captured void on both sides), then re-extract faces so adjacent pockets fuse!
-        if !active_polys.is_empty() && self.prune_buried_player_walls(&active_polys) {
+        // Dissolve any player-wall sub-segment that no longer borders an active face
+        // (i.e. captured void on both sides), then re-extract faces (with any detached island holes!)
+        if !active_faces.is_empty() && self.prune_buried_player_walls(&active_faces) {
             faces = extract_interior_faces(&self.border_walls, &self.player_walls);
             if !faces.is_empty() {
                 let (re_area, _, re_captured) = partition_faces(faces);
                 active_area = re_area;
-                new_captured_polys = re_captured;
+                new_captured_faces = re_captured;
             }
         }
 
         let mut new_captured_tris = Vec::new();
-        for poly in &new_captured_polys {
-            new_captured_tris.extend(triangulate_polygon(poly));
+        for face in &new_captured_faces {
+            new_captured_tris.extend(triangulate_face(face));
         }
 
         let total_area = (self.width * self.height).max(1.0);
-        self.captured_polys = new_captured_polys;
+        self.captured_faces = new_captured_faces;
         self.captured_tris = new_captured_tris;
         self.cleared_ratio = (1.0 - (active_area / total_area)).clamp(0.0, 1.0);
         ((self.cleared_ratio - prev_ratio).max(0.0)) * total_area
     }
 
     /// Splits `player_walls` at all intersections/T-junctions, drops every sub-segment
-    /// whose both sides lie outside `active_polys` (buried inside captured void), and
+    /// whose both sides lie outside `active_faces` (buried inside captured void), and
     /// re-merges collinear contiguous surviving pieces. Returns `true` if any sub-segment dissolved.
-    fn prune_buried_player_walls(&mut self, active_polys: &[Vec<Pt>]) -> bool {
-        if self.player_walls.is_empty() || active_polys.is_empty() {
+    fn prune_buried_player_walls(&mut self, active_faces: &[PlanarFace]) -> bool {
+        if self.player_walls.is_empty() || active_faces.is_empty() {
             return false;
         }
 
@@ -696,9 +712,9 @@ impl PlanarArena {
                 let p_plus = [mid[0] + probe_eps * nx, mid[1] + probe_eps * ny];
                 let p_minus = [mid[0] - probe_eps * nx, mid[1] - probe_eps * ny];
 
-                let touches_active = active_polys
+                let touches_active = active_faces
                     .iter()
-                    .any(|poly| point_in_polygon(p_plus, poly) || point_in_polygon(p_minus, poly));
+                    .any(|face| face.contains_point(p_plus) || face.contains_point(p_minus));
 
                 if touches_active {
                     let cseg = canonical_wall_seg(p0, p1);
@@ -1029,9 +1045,9 @@ fn segment_intersection_params(a1: Pt, a2: Pt, b1: Pt, b2: Pt) -> Option<(f32, f
     }
 }
 
-/// Extracts all bounded interior polygon faces from the planar straight-line graph
-/// formed by `border` + `player_walls`, pruning dangling degree-1 peninsula stubs first.
-fn extract_interior_faces(border: &[WallSeg; 4], player_walls: &[WallSeg]) -> Vec<Vec<Pt>> {
+/// Extracts all bounded interior planar faces (including disconnected floating island holes!)
+/// from `border` + `player_walls`, pruning dangling degree-1 peninsula stubs first.
+fn extract_interior_faces(border: &[WallSeg; 4], player_walls: &[WallSeg]) -> Vec<PlanarFace> {
     let mut raw_segs: Vec<WallSeg> = Vec::with_capacity(4 + player_walls.len());
     raw_segs.extend_from_slice(border);
     raw_segs.extend_from_slice(player_walls);
@@ -1156,9 +1172,13 @@ fn extract_interior_faces(border: &[WallSeg; 4], player_walls: &[WallSeg]) -> Ve
         });
     }
 
-    // 5. Walk minimal planar cycles; bounded interior faces have `signed_area > 0`
+    // 5. Walk minimal planar cycles:
+    //    - `signed_area > 0` => outer boundary of a bounded interior face
+    //    - `signed_area < 0` => either the unbounded exterior of `border`, or the outer
+    //      silhouette of a disconnected floating island (a hole inside an enclosing face!)
     let mut visited = vec![false; half_edges.len()];
-    let mut faces = Vec::new();
+    let mut faces: Vec<PlanarFace> = Vec::new();
+    let mut hole_candidates: Vec<(Vec<Pt>, f32)> = Vec::new();
 
     for start_he in 0..half_edges.len() {
         if visited[start_he] {
@@ -1193,8 +1213,40 @@ fn extract_interior_faces(border: &[WallSeg; 4], player_walls: &[WallSeg]) -> Ve
         if valid && curr == start_he && poly.len() >= 3 {
             let area = polygon_signed_area(&poly);
             if area > 1e-2 {
-                faces.push(poly);
+                faces.push(PlanarFace {
+                    outer: poly,
+                    holes: Vec::new(),
+                    net_area: area,
+                });
+            } else if area < -1e-2 {
+                hole_candidates.push((poly, -area));
             }
+        }
+    }
+
+    // 6. Attach every disconnected interior island hole to its minimal enclosing positive face!
+    //    (The unbounded outer cycle of `border` has area == W*H, so no positive face has larger
+    //    area and it is automatically ignored.)
+    let outer_areas: Vec<f32> = faces.iter().map(|f| f.net_area).collect();
+    for (hole_ring, hole_area) in hole_candidates {
+        let sample = hole_ring[0];
+        let mut best_parent: Option<usize> = None;
+        let mut best_parent_area = f32::INFINITY;
+
+        for (f_idx, face) in faces.iter().enumerate() {
+            let f_outer_area = outer_areas[f_idx];
+            if f_outer_area > hole_area + 1e-2
+                && f_outer_area < best_parent_area
+                && point_in_polygon(sample, &face.outer)
+            {
+                best_parent = Some(f_idx);
+                best_parent_area = f_outer_area;
+            }
+        }
+
+        if let Some(p_idx) = best_parent {
+            faces[p_idx].net_area = (faces[p_idx].net_area - hole_area).max(0.0);
+            faces[p_idx].holes.push(hole_ring);
         }
     }
 
@@ -1232,57 +1284,197 @@ pub fn point_in_polygon(p: Pt, poly: &[Pt]) -> bool {
     inside
 }
 
+/// Triangulates a planar face that may contain zero or more disconnected island holes
+/// using Eberly / Earcut horizontal-ray bridge-edge merging followed by ear clipping.
+pub fn triangulate_face(face: &PlanarFace) -> Vec<[Pt; 3]> {
+    if face.holes.is_empty() {
+        return triangulate_polygon(&face.outer);
+    }
+    let bridged = bridge_holes_into_outer(&face.outer, &face.holes);
+    triangulate_ring_impl(&bridged, false)
+}
+
 /// Ear-clipping triangulation for a simple polygon with `signed_area > 0`.
 pub fn triangulate_polygon(poly: &[Pt]) -> Vec<[Pt; 3]> {
-    let mut idxs: Vec<usize> = Vec::with_capacity(poly.len());
-    for i in 0..poly.len() {
-        if idxs.is_empty()
-            || (poly[i][0] - poly[*idxs.last().unwrap()][0])
-                .hypot(poly[i][1] - poly[*idxs.last().unwrap()][1])
-                > 1e-3
+    triangulate_ring_impl(poly, true)
+}
+
+fn clean_ring(poly: &[Pt]) -> Vec<Pt> {
+    let mut out: Vec<Pt> = Vec::with_capacity(poly.len());
+    for &p in poly {
+        if out
+            .last()
+            .is_none_or(|&prev| (p[0] - prev[0]).hypot(p[1] - prev[1]) > 1e-3)
         {
-            idxs.push(i);
+            out.push(p);
         }
     }
-    if idxs.len() >= 2
-        && (poly[idxs[0]][0] - poly[*idxs.last().unwrap()][0])
-            .hypot(poly[idxs[0]][1] - poly[*idxs.last().unwrap()][1])
-            <= 1e-3
+    if out.len() >= 2
+        && (out[0][0] - out[out.len() - 1][0]).hypot(out[0][1] - out[out.len() - 1][1]) <= 1e-3
     {
-        idxs.pop();
+        out.pop();
+    }
+    out
+}
+
+fn bridge_holes_into_outer(outer: &[Pt], holes: &[Vec<Pt>]) -> Vec<Pt> {
+    let mut ring = clean_ring(outer);
+    if ring.len() < 3 {
+        return ring;
     }
 
-    // Simplify 180-degree collinear midpoints (e.g. dual-ray launch origin along a straight chord)
-    let mut simplified = true;
-    while simplified && idxs.len() > 3 {
-        simplified = false;
-        let m = idxs.len();
-        for i in 0..m {
-            let a = poly[idxs[(i + m - 1) % m]];
-            let b = poly[idxs[i]];
-            let c = poly[idxs[(i + 1) % m]];
-            let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-            let dot = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]);
-            if cross.abs() <= 1e-3 && dot >= 0.0 {
-                idxs.remove(i);
-                simplified = true;
-                break;
+    let mut cleaned_holes: Vec<(f32, usize, Vec<Pt>)> = Vec::with_capacity(holes.len());
+    for raw_h in holes {
+        let mut h = clean_ring(raw_h);
+        if h.len() < 3 {
+            continue;
+        }
+        // Hole winding must oppose outer winding (`signed_area < 0`)
+        if polygon_signed_area(&h) > 0.0 {
+            h.reverse();
+        }
+        let mut rightmost_idx = 0usize;
+        let mut max_x = h[0][0];
+        for (i, &p) in h.iter().enumerate().skip(1) {
+            if p[0] > max_x {
+                max_x = p[0];
+                rightmost_idx = i;
+            }
+        }
+        cleaned_holes.push((max_x, rightmost_idx, h));
+    }
+
+    // Process holes from rightmost (`max_x` descending) to leftmost so eastward rays never cross unmerged holes
+    cleaned_holes.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    for (_, m_idx, hole) in cleaned_holes {
+        let m_pt = hole[m_idx];
+        let mx = m_pt[0];
+        let my = m_pt[1];
+        let rlen = ring.len();
+
+        let mut best_ix = f32::INFINITY;
+        let mut cand_idx: Option<usize> = None;
+
+        for i in 0..rlen {
+            let a = ring[i];
+            let b = ring[(i + 1) % rlen];
+            if (a[1] > my) != (b[1] > my) {
+                let ix = a[0] + (my - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                if ix >= mx - 1e-4 && ix < best_ix {
+                    best_ix = ix;
+                    cand_idx = Some(if a[0] >= b[0] { i } else { (i + 1) % rlen });
+                }
+            }
+        }
+
+        let Some(mut bridge_idx) = cand_idx else {
+            continue;
+        };
+
+        let p_cand = ring[bridge_idx];
+        if (p_cand[1] - my).abs() > 1e-4 {
+            let hit_pt = [best_ix, my];
+            let (t0, t1, t2) = {
+                let cross =
+                    (hit_pt[0] - mx) * (p_cand[1] - my) - (hit_pt[1] - my) * (p_cand[0] - mx);
+                if cross >= 0.0 {
+                    (m_pt, hit_pt, p_cand)
+                } else {
+                    (m_pt, p_cand, hit_pt)
+                }
+            };
+
+            let mut best_tan =
+                (p_cand[1] - my).abs() / (p_cand[0] - mx).max(1e-5).hypot(p_cand[1] - my);
+            let mut best_dist_sq = (p_cand[0] - mx).powi(2) + (p_cand[1] - my).powi(2);
+
+            for k in 0..rlen {
+                let curr = ring[k];
+                if (curr[0] - mx).hypot(curr[1] - my) <= 1e-4
+                    || (curr[0] - p_cand[0]).hypot(curr[1] - p_cand[1]) <= 1e-4
+                {
+                    continue;
+                }
+                let prev = ring[(k + rlen - 1) % rlen];
+                let next = ring[(k + 1) % rlen];
+                let turn = (curr[0] - prev[0]) * (next[1] - prev[1])
+                    - (curr[1] - prev[1]) * (next[0] - prev[0]);
+                // Reflex vertex inside visibility triangle `(m_pt, hit_pt, p_cand)`
+                if turn <= 1e-5 && point_in_triangle(curr, t0, t1, t2) {
+                    let dx = (curr[0] - mx).max(0.0);
+                    let dy = (curr[1] - my).abs();
+                    let hyp = dx.hypot(dy).max(1e-5);
+                    let tan_score = dy / hyp;
+                    let dist_sq = dx * dx + dy * dy;
+                    if tan_score < best_tan - 1e-5
+                        || ((tan_score - best_tan).abs() <= 1e-5 && dist_sq < best_dist_sq)
+                    {
+                        best_tan = tan_score;
+                        best_dist_sq = dist_sq;
+                        bridge_idx = k;
+                    }
+                }
+            }
+        }
+
+        let mut next_ring = Vec::with_capacity(ring.len() + hole.len() + 2);
+        next_ring.extend_from_slice(&ring[..=bridge_idx]);
+        for offset in 0..hole.len() {
+            next_ring.push(hole[(m_idx + offset) % hole.len()]);
+        }
+        next_ring.push(hole[m_idx]);
+        next_ring.push(ring[bridge_idx]);
+        if bridge_idx + 1 < ring.len() {
+            next_ring.extend_from_slice(&ring[(bridge_idx + 1)..]);
+        }
+        ring = next_ring;
+    }
+
+    ring
+}
+
+fn same_pt(a: Pt, b: Pt) -> bool {
+    (a[0] - b[0]).hypot(a[1] - b[1]) <= 1e-4
+}
+
+fn triangulate_ring_impl(poly: &[Pt], simplify_collinear: bool) -> Vec<[Pt; 3]> {
+    let cleaned = clean_ring(poly);
+    let mut idxs: Vec<usize> = (0..cleaned.len()).collect();
+
+    if simplify_collinear {
+        let mut simplified = true;
+        while simplified && idxs.len() > 3 {
+            simplified = false;
+            let m = idxs.len();
+            for i in 0..m {
+                let a = cleaned[idxs[(i + m - 1) % m]];
+                let b = cleaned[idxs[i]];
+                let c = cleaned[idxs[(i + 1) % m]];
+                let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                let dot = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]);
+                if cross.abs() <= 1e-3 && dot >= 0.0 {
+                    idxs.remove(i);
+                    simplified = true;
+                    break;
+                }
             }
         }
     }
 
     let mut tris = Vec::with_capacity(idxs.len().saturating_sub(2));
+    let max_iters = idxs.len() * idxs.len() + 64;
     let mut guard = 0usize;
 
-    while idxs.len() > 3 && guard < 256 {
+    while idxs.len() > 3 && guard < max_iters {
         guard += 1;
         let m = idxs.len();
         let mut clipped = false;
 
         for i in 0..m {
-            let a = poly[idxs[(i + m - 1) % m]];
-            let b = poly[idxs[i]];
-            let c = poly[idxs[(i + 1) % m]];
+            let a = cleaned[idxs[(i + m - 1) % m]];
+            let b = cleaned[idxs[i]];
+            let c = cleaned[idxs[(i + 1) % m]];
 
             let turn = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
             if turn <= 1e-5 {
@@ -1290,10 +1482,11 @@ pub fn triangulate_polygon(poly: &[Pt]) -> Vec<[Pt; 3]> {
             }
 
             let any_inside = (0..m).any(|k| {
-                if k == (i + m - 1) % m || k == i || k == (i + 1) % m {
+                let pk = cleaned[idxs[k]];
+                if same_pt(pk, a) || same_pt(pk, b) || same_pt(pk, c) {
                     return false;
                 }
-                point_in_triangle(poly[idxs[k]], a, b, c)
+                point_in_triangle(pk, a, b, c)
             });
 
             if !any_inside {
@@ -1305,17 +1498,61 @@ pub fn triangulate_polygon(poly: &[Pt]) -> Vec<[Pt; 3]> {
         }
 
         if !clipped {
-            // Fallback fan from first remaining vertex for nearly-collinear vertices
-            let a = poly[idxs[0]];
-            for i in 1..(idxs.len() - 1) {
-                tris.push([a, poly[idxs[i]], poly[idxs[i + 1]]]);
+            // 1. Prune any degenerate collinear/collapsed bridge vertex (`|turn| <= 1e-3`)
+            let mut pruned_degenerate = false;
+            for i in 0..m {
+                let a = cleaned[idxs[(i + m - 1) % m]];
+                let b = cleaned[idxs[i]];
+                let c = cleaned[idxs[(i + 1) % m]];
+                let turn = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                if turn.abs() <= 1e-3 || same_pt(a, c) {
+                    idxs.remove(i);
+                    pruned_degenerate = true;
+                    break;
+                }
             }
-            return tris;
+            if pruned_degenerate {
+                continue;
+            }
+
+            // 2. Relaxed strict-interior ear pass so numerical boundary grazes on bridges still clip cleanly
+            for i in 0..m {
+                let a = cleaned[idxs[(i + m - 1) % m]];
+                let b = cleaned[idxs[i]];
+                let c = cleaned[idxs[(i + 1) % m]];
+                let turn = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                if turn <= 1e-6 {
+                    continue;
+                }
+                let any_strict = (0..m).any(|k| {
+                    let pk = cleaned[idxs[k]];
+                    if same_pt(pk, a) || same_pt(pk, b) || same_pt(pk, c) {
+                        return false;
+                    }
+                    point_in_triangle_strict(pk, a, b, c)
+                });
+                if !any_strict {
+                    tris.push([a, b, c]);
+                    idxs.remove(i);
+                    clipped = true;
+                    break;
+                }
+            }
+
+            if !clipped {
+                break;
+            }
         }
     }
 
     if idxs.len() == 3 {
-        tris.push([poly[idxs[0]], poly[idxs[1]], poly[idxs[2]]]);
+        let a = cleaned[idxs[0]];
+        let b = cleaned[idxs[1]];
+        let c = cleaned[idxs[2]];
+        let turn = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if turn.abs() > 1e-5 {
+            tris.push([a, b, c]);
+        }
     }
     tris
 }
@@ -1325,6 +1562,13 @@ fn point_in_triangle(p: Pt, a: Pt, b: Pt, c: Pt) -> bool {
     let c2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]);
     let c3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]);
     c1 >= -1e-4 && c2 >= -1e-4 && c3 >= -1e-4
+}
+
+fn point_in_triangle_strict(p: Pt, a: Pt, b: Pt, c: Pt) -> bool {
+    let c1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let c2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]);
+    let c3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]);
+    c1 > 1e-4 && c2 > 1e-4 && c3 > 1e-4
 }
 
 #[cfg(test)]
@@ -1493,14 +1737,103 @@ mod tests {
             "All 3 buried interior parallel walls must dissolve, leaving only the 2 outer boundary walls"
         );
         assert_eq!(
-            arena.captured_polys.len(),
+            arena.captured_faces.len(),
             1,
-            "Adjacent captured strips must fuse into 1 continuous captured polygon"
+            "Adjacent captured strips must fuse into 1 continuous captured face"
         );
         assert!(
             arena.cleared_ratio > 0.12,
             "Merged diagonal captured canyon must advance cleared_ratio (got {})",
             arena.cleared_ratio
+        );
+    }
+
+    #[test]
+    fn floating_active_island_detached_from_border_preserves_hole_and_clears_level() {
+        let mut arena = PlanarArena::new(28.0, 20.0);
+        // Exact reproduction of the user's Level 3 Free-Angle screenshot:
+        // - Atom 0 at (6.0, 14.0) enclosed inside a floating 4-wall diamond island
+        // - Atoms 1 & 2 at (16.5, 5.5) inside a top U-pocket
+        // - Atom 3 at (23.0, 10.0) inside a right V-pocket
+        let atoms = [[6.0f32, 14.0], [16.5, 5.0], [16.5, 6.0], [23.0, 10.0]];
+
+        // Floating diamond island around (6.0, 14.0): vertices (6,10) -> (10,14) -> (6,18) -> (2,14) (area = 32.0)
+        arena
+            .player_walls
+            .push(canonical_wall_seg([6.0, 10.0], [10.0, 14.0]));
+        arena
+            .player_walls
+            .push(canonical_wall_seg([10.0, 14.0], [6.0, 18.0]));
+        arena
+            .player_walls
+            .push(canonical_wall_seg([6.0, 18.0], [2.0, 14.0]));
+        arena
+            .player_walls
+            .push(canonical_wall_seg([2.0, 14.0], [6.0, 10.0]));
+
+        // Top U-pocket around (16.5, 5.5): (12,0) -> (13,8) -> (19,8) -> (20,0) (trapezoid area = 8 * (8 + 6) / 2 = 56.0)
+        arena
+            .player_walls
+            .push(canonical_wall_seg([12.0, 0.0], [13.0, 8.0]));
+        arena
+            .player_walls
+            .push(canonical_wall_seg([13.0, 8.0], [19.0, 8.0]));
+        arena
+            .player_walls
+            .push(canonical_wall_seg([19.0, 8.0], [20.0, 0.0]));
+
+        // Right V-pocket around (23.0, 10.0): (28,7) -> (20,10) -> (28,13) (triangle area = 0.5 * 6 * 8 = 24.0)
+        arena
+            .player_walls
+            .push(canonical_wall_seg([28.0, 7.0], [20.0, 10.0]));
+        arena
+            .player_walls
+            .push(canonical_wall_seg([20.0, 10.0], [28.0, 13.0]));
+
+        arena.recompute_captured_regions(&atoms);
+
+        // Total active area = 32 + 56 + 24 = 112.0 => captured area = 560 - 112 = 448.0 (80.0% >= 75%!)
+        let expected_ratio = 448.0 / 560.0;
+        assert!(
+            (arena.cleared_ratio - expected_ratio).abs() < 0.005,
+            "Floating diamond island must punch a hole out of the captured void (expected ratio {expected_ratio:.4}, got {:.4})",
+            arena.cleared_ratio
+        );
+        assert_eq!(arena.captured_faces.len(), 1);
+        assert_eq!(
+            arena.captured_faces[0].holes.len(),
+            1,
+            "Captured outer void must record 1 interior island hole"
+        );
+
+        // Inside the floating diamond island is STILL active; outside in the void is CAPTURED!
+        assert!(
+            arena.is_point_in_active_space([6.0, 14.0]),
+            "Interior of floating diamond island must remain active"
+        );
+        assert!(
+            !arena.is_point_in_active_space([14.0, 14.0]),
+            "Outer captured void must reject aiming/firing"
+        );
+
+        // Verify triangulated GPU fill covers exact net captured area (448.0) and ZERO triangles overlap the island interior!
+        let tri_area_sum: f32 = arena
+            .captured_tris
+            .iter()
+            .map(|t| polygon_signed_area(t).abs())
+            .sum();
+        assert!(
+            (tri_area_sum - 448.0).abs() < 0.25,
+            "Bridged ear-clipped triangles must sum to exact net captured area 448.0, got {tri_area_sum}"
+        );
+        assert!(
+            !arena.captured_tris.iter().any(|t| point_in_triangle_strict(
+                [6.0, 14.0],
+                t[0],
+                t[1],
+                t[2]
+            )),
+            "No captured fill triangle may cross over the floating active island!"
         );
     }
 }

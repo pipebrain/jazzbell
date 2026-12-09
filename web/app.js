@@ -594,9 +594,123 @@ async function boot() {
     }
   });
 
+  const debugTraceBox = document.getElementById("debug-trace-output");
+  const btnDownloadTrace = document.getElementById("btn-download-trace");
+  const btnRefreshTrace = document.getElementById("btn-refresh-trace");
+
+  const refreshDebugTraceBox = () => {
+    if (debugTraceBox) {
+      debugTraceBox.value = engine.export_debug_trace_json();
+    }
+    return debugTraceBox ? debugTraceBox.value : engine.export_debug_trace_json();
+  };
+
   btnSettings.addEventListener("click", () => {
+    refreshDebugTraceBox();
     dialog.showModal();
   });
+
+  window.jazzbellExportTrace = () => JSON.parse(engine.export_debug_trace_json());
+
+  if (btnRefreshTrace) {
+    btnRefreshTrace.addEventListener("click", () => {
+      refreshDebugTraceBox();
+    });
+  }
+
+  if (btnDownloadTrace) {
+    btnDownloadTrace.addEventListener("click", () => {
+      const jsonText = refreshDebugTraceBox();
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const blob = new Blob([jsonText], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `jazzbell-trace-v${engine.version()}-${stamp}.json`;
+      document.body.append(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    });
+  }
+
+  const copyTimers = new WeakMap();
+  let lastCopyAnnouncement = "";
+
+  const legacyCopyFallback = (text) => {
+    const previousFocus = document.activeElement;
+    const field = Object.assign(document.createElement("textarea"), { value: text });
+    field.setAttribute("readonly", "");
+    field.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
+    document.body.append(field);
+    field.select();
+    try {
+      return document.execCommand("copy");
+    } finally {
+      field.remove();
+      previousFocus?.focus({ preventScroll: true });
+    }
+  };
+
+  const reportCopyOutcome = (button, ok) => {
+    const tip = button.nextElementSibling;
+    if (!tip) return;
+    clearTimeout(copyTimers.get(button));
+    button.removeAttribute("data-copied");
+    button.removeAttribute("data-failed");
+    let message = ok ? "Copied" : "Copy failed";
+    if (message === lastCopyAnnouncement) message += "\u00A0";
+    lastCopyAnnouncement = message;
+    tip.textContent = "";
+    void button.offsetWidth;
+    button.setAttribute(ok ? "data-copied" : "data-failed", "");
+    requestAnimationFrame(() => {
+      tip.textContent = message;
+    });
+    copyTimers.set(
+      button,
+      setTimeout(() => {
+        button.removeAttribute("data-copied");
+        button.removeAttribute("data-failed");
+        tip.textContent = "";
+      }, 2200)
+    );
+  };
+
+  const handleCopyCommand = async (button, target) => {
+    if (target === debugTraceBox) {
+      refreshDebugTraceBox();
+    }
+    const text = target.matches("input, textarea") ? target.value : target.innerText.trim();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      reportCopyOutcome(button, true);
+    } catch {
+      const ok = legacyCopyFallback(text);
+      reportCopyOutcome(button, ok);
+    }
+  };
+
+  if ("CommandEvent" in window) {
+    document.addEventListener(
+      "command",
+      (event) => {
+        if (event.command && event.command.startsWith("--copy") && event.target) {
+          handleCopyCommand(event.source, event.target);
+        }
+      },
+      true
+    );
+  } else {
+    document.addEventListener("click", (event) => {
+      if (event.defaultPrevented) return;
+      const button = event.target.closest('button[command^="--copy"]');
+      if (!button) return;
+      const target = document.getElementById(button.getAttribute("commandfor"));
+      if (target) handleCopyCommand(button, target);
+    });
+  }
 
   const handleImportedFile = async (file) => {
     if (!file) return;

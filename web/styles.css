@@ -792,3 +792,53 @@ input[type="file"]::file-selector-button {
     color: var(--text-muted);
   }
 }
+
+.trace-box {
+  display: block;
+  inline-size: 100%;
+  margin-block: 0.45rem 0.6rem;
+  padding: 0.55rem 0.65rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border-subtle);
+  background: #060b1b;
+  color: #bceaff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  resize: vertical;
+}
+
+.trace-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.copy-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+#btn-copy-trace {
+  min-inline-size: 24px;
+  min-block-size: 24px;
+}
+
+.copy-tip {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--accent-cyan);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+#btn-copy-trace[data-copied] + .copy-tip {
+  opacity: 1;
+}
+
+#btn-copy-trace[data-failed] + .copy-tip {
+  color: #ff6b81;
+  opacity: 1;
+}

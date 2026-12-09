@@ -7,7 +7,7 @@ pub mod planar;
 use std::collections::VecDeque;
 
 use planar::{
-    PlanarArena, Pt, VECTOR_WALL_HALF_THICK, dist_and_closest_on_seg, point_in_polygon,
+    PlanarArena, Pt, VECTOR_WALL_HALF_THICK, dist_and_closest_on_obb, point_in_polygon,
     reflect_circle_against_segments,
 };
 use rapier2d::dynamics::{CoefficientCombineRule, RigidBodyBuilder, RigidBodyHandle};
@@ -420,17 +420,27 @@ impl Chamber {
         }
 
         if use_planar {
-            // Smooth arbitrary-angle capsule colliders for every anchored sloped wall segment!
-            for seg in &self.planar.player_walls {
-                let col = ColliderBuilder::capsule_from_endpoints(
-                    Vector::new(seg.a[0], seg.a[1]),
-                    Vector::new(seg.b[0], seg.b[1]),
-                    VECTOR_WALL_HALF_THICK,
-                )
-                .restitution(1.0)
-                .friction(0.0)
-                .restitution_combine_rule(CoefficientCombineRule::Max)
-                .friction_combine_rule(CoefficientCombineRule::Min);
+            // Exact 90-degree oriented cuboid colliders for every flush-trimmed sloped wall segment!
+            for idx in 0..self.planar.player_walls.len() {
+                let Some(tb) = self.planar.trimmed_wall_beam(idx, VECTOR_WALL_HALF_THICK) else {
+                    continue;
+                };
+                let dx = tb.end_mid[0] - tb.start_mid[0];
+                let dy = tb.end_mid[1] - tb.start_mid[1];
+                let len = dx.hypot(dy);
+                if len <= 1e-4 {
+                    continue;
+                }
+                let cx = 0.5 * (tb.start_mid[0] + tb.end_mid[0]);
+                let cy = 0.5 * (tb.start_mid[1] + tb.end_mid[1]);
+                let angle = dy.atan2(dx);
+                let col = ColliderBuilder::cuboid(len * 0.5, VECTOR_WALL_HALF_THICK)
+                    .translation(Vector::new(cx, cy))
+                    .rotation(angle)
+                    .restitution(1.0)
+                    .friction(0.0)
+                    .restitution_combine_rule(CoefficientCombineRule::Max)
+                    .friction_combine_rule(CoefficientCombineRule::Min);
                 let handle =
                     rs.world
                         .colliders
@@ -690,11 +700,11 @@ impl Chamber {
             let origin = self.planar.active_rays[idx].origin;
             let tip = self.planar.active_rays[idx].tip();
 
-            // Continuous circle-vs-growing-laser-segment collision test
+            // Continuous circle-vs-90-degree-OBB growing beam collision test (0.84-cell width => 0.42 half-width)
             let mut hit_pos = None;
             for atom in &self.atoms {
-                let (dist, _) = dist_and_closest_on_seg([atom.x, atom.y], origin, tip);
-                if dist < atom.radius * 0.90 + VECTOR_WALL_HALF_THICK {
+                let (dist, _, _) = dist_and_closest_on_obb([atom.x, atom.y], origin, tip, 0.42);
+                if dist < atom.radius * 0.92 {
                     hit_pos = Some((atom.x, atom.y));
                     break;
                 }
@@ -716,13 +726,10 @@ impl Chamber {
             }
 
             self.planar.active_rays[idx].current_len += ray_speed * dt;
-            if self.planar.active_rays[idx].current_len >= self.planar.active_rays[idx].max_len {
+            if self.planar.active_rays[idx].current_len >= self.planar.active_rays[idx].anchor_len {
                 let ray = self.planar.active_rays.remove(idx);
-                let seg_len = ray.max_len.round().max(1.0) as usize;
-                self.planar.player_walls.push(planar::WallSeg {
-                    a: ray.origin,
-                    b: ray.target_hit,
-                });
+                let seg_len = ray.anchor_len.round().max(1.0) as usize;
+                self.planar.insert_or_merge_wall(ray.origin, ray.target_hit);
                 self.score += (seg_len as u32) * 15;
                 events.push(SimEvent::WallAnchored {
                     cells_sealed: seg_len,

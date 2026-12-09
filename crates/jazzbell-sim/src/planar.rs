@@ -1,12 +1,13 @@
-//! Grid-free continuous 2D planar vector slicing engine for JazzBell v0.0.5.
+//! Grid-free continuous 2D planar vector slicing engine for JazzBell v0.0.7.
 //!
 //! Replaces blocky grid-cell stair-stepping with true continuous line segments,
-//! exact ray-segment intersection, planar half-edge polygon face extraction,
-//! Shoelace exact area calculation, ear-clipping triangulation, and true
-//! surface-normal ball reflections at any angle (0..360 degrees).
+//! exact ray-segment intersection, collinear dual-ray merging, zero-overlap
+//! flush T-junction/border trimming, 90-degree OBB bulkhead physics, planar
+//! half-edge polygon face extraction, Shoelace exact area calculation, and
+//! ear-clipping triangulation.
 
-/// Half-thickness (`0.48` cells => `~1.0` full cell width) matching orthogonal 2-Way/Quad/Chaos walls.
-pub const VECTOR_WALL_HALF_THICK: f32 = 0.48;
+/// Exact half-thickness (`0.50` cells => `1.0` full cell width) matching orthogonal 2-Way/Quad/Chaos walls.
+pub const VECTOR_WALL_HALF_THICK: f32 = 0.50;
 const SNAP_EPS: f32 = 1e-3;
 
 pub type Pt = [f32; 2];
@@ -17,6 +18,20 @@ pub struct WallSeg {
     pub b: Pt,
 }
 
+/// Exact 4-corner flush-trimmed planar beam in isotropic chamber grid coordinates.
+///
+/// `da == 0.0` / `db == 0.0` produce crisp 90-degree perpendicular flat edges;
+/// non-zero `da` / `db` flush-miter angled T-junctions and outer borders so
+/// segments never overlap existing walls or leave corner gaps.
+#[derive(Debug, Clone, Copy)]
+pub struct TrimmedBeam {
+    pub start_mid: Pt,
+    pub end_mid: Pt,
+    pub half_width: f32,
+    pub da: f32,
+    pub db: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct VectorRay {
     pub origin: Pt,
@@ -24,6 +39,8 @@ pub struct VectorRay {
     pub side: u8,
     pub current_len: f32,
     pub max_len: f32,
+    /// Visual/physical stopping distance where the beam finishes meeting the target wall's outer face.
+    pub anchor_len: f32,
     pub target_hit: Pt,
 }
 
@@ -144,18 +161,249 @@ impl PlanarArena {
             if let Some((dist, hit_pt)) = self.cast_to_nearest_wall(origin, dir)
                 && dist > 0.08
             {
-                self.active_rays.push(VectorRay {
-                    origin,
-                    dir,
-                    side,
-                    current_len: 0.06,
-                    max_len: dist,
-                    target_hit: hit_pt,
-                });
+                let normal = [-dir[1], dir[0]];
+                let (u_pos, u_neg) = self.compute_pullback_at_point(
+                    hit_pt,
+                    [-dir[0], -dir[1]],
+                    normal,
+                    VECTOR_WALL_HALF_THICK,
+                    None,
+                );
+                let b_pos = (dist - u_pos).max(0.0);
+                let b_neg = (dist - u_neg).max(0.0);
+                let anchor_len = b_pos.max(b_neg);
+                if anchor_len > 0.03 {
+                    self.active_rays.push(VectorRay {
+                        origin,
+                        dir,
+                        side,
+                        current_len: 0.04f32.min(anchor_len),
+                        max_len: dist,
+                        anchor_len,
+                        target_hit: hit_pt,
+                    });
+                }
             }
         }
 
         !self.active_rays.is_empty()
+    }
+
+    /// Anchors a completed ray segment `[origin, target_hit]`, merging collinear twin
+    /// dual-ray halves at `origin` into a single unbroken `WallSeg` so there is zero
+    /// mid-wall overlap or bevel seam.
+    pub fn insert_or_merge_wall(&mut self, origin: Pt, target_hit: Pt) {
+        let dx = target_hit[0] - origin[0];
+        let dy = target_hit[1] - origin[1];
+        let len = dx.hypot(dy);
+        if len <= 1e-4 {
+            return;
+        }
+        let dir_new = [dx / len, dy / len];
+
+        // Ensure `origin` does not lie on an unrelated third wall before merging across it
+        let origin_touches_border = self.border_walls.iter().any(|b| {
+            let (d, _) = dist_and_closest_on_seg(origin, b.a, b.b);
+            d <= SNAP_EPS * 4.0
+        });
+
+        if !origin_touches_border {
+            let mut merge_candidate: Option<(usize, Pt)> = None;
+            let mut other_touch = false;
+
+            for (idx, seg) in self.player_walls.iter().enumerate() {
+                let da = (seg.a[0] - origin[0]).hypot(seg.a[1] - origin[1]);
+                let db = (seg.b[0] - origin[0]).hypot(seg.b[1] - origin[1]);
+
+                if da <= SNAP_EPS * 4.0 || db <= SNAP_EPS * 4.0 {
+                    let other_ep = if da <= db { seg.b } else { seg.a };
+                    let ox = other_ep[0] - origin[0];
+                    let oy = other_ep[1] - origin[1];
+                    let olen = ox.hypot(oy);
+                    if olen > 1e-4 {
+                        let dir_existing = [ox / olen, oy / olen];
+                        let dot = dir_existing[0] * dir_new[0] + dir_existing[1] * dir_new[1];
+                        if dot < -0.999 && merge_candidate.is_none() {
+                            merge_candidate = Some((idx, other_ep));
+                            continue;
+                        }
+                    }
+                    other_touch = true;
+                } else {
+                    let (d, _) = dist_and_closest_on_seg(origin, seg.a, seg.b);
+                    if d <= SNAP_EPS * 4.0 {
+                        other_touch = true;
+                    }
+                }
+            }
+
+            if !other_touch && let Some((idx, other_ep)) = merge_candidate {
+                self.player_walls[idx] = canonical_wall_seg(other_ep, target_hit);
+                return;
+            }
+        }
+
+        self.player_walls
+            .push(canonical_wall_seg(origin, target_hit));
+    }
+
+    /// Computes a zero-overlap flush-trimmed beam for anchored wall `wall_idx`.
+    /// Free ends (such as half-shattered peninsula stubs) and 90-degree T-junctions
+    /// receive exact 90-degree perpendicular edges (`da == 0` / `db == 0`).
+    pub fn trimmed_wall_beam(&self, wall_idx: usize, half_width: f32) -> Option<TrimmedBeam> {
+        let seg = *self.player_walls.get(wall_idx)?;
+        let dx = seg.b[0] - seg.a[0];
+        let dy = seg.b[1] - seg.a[1];
+        let len = dx.hypot(dy);
+        if len <= 1e-4 {
+            return None;
+        }
+        let tangent = [dx / len, dy / len];
+        let normal = [-tangent[1], tangent[0]];
+
+        let (a_pos, a_neg) =
+            self.compute_pullback_at_point(seg.a, tangent, normal, half_width, Some(wall_idx));
+        let (u_b_pos, u_b_neg) = self.compute_pullback_at_point(
+            seg.b,
+            [-tangent[0], -tangent[1]],
+            normal,
+            half_width,
+            Some(wall_idx),
+        );
+        let b_pos = (len - u_b_pos).max(a_pos);
+        let b_neg = (len - u_b_neg).max(a_neg);
+
+        build_trimmed_beam(seg.a, tangent, half_width, a_pos, a_neg, b_pos, b_neg)
+    }
+
+    /// Computes a zero-overlap beam for an active growing ray:
+    /// exact 90-degree butt cut at `origin` (`da == 0`), exact 90-degree front edge while
+    /// growing in open space (`db == 0`), and flush-clipped against the target wall's outer face.
+    pub fn trimmed_active_ray_beam(&self, ray: &VectorRay, half_width: f32) -> Option<TrimmedBeam> {
+        let tangent = ray.dir;
+        let normal = [-tangent[1], tangent[0]];
+        let (u_b_pos, u_b_neg) = self.compute_pullback_at_point(
+            ray.target_hit,
+            [-tangent[0], -tangent[1]],
+            normal,
+            half_width,
+            None,
+        );
+        let max_b_pos = (ray.max_len - u_b_pos).max(0.0);
+        let max_b_neg = (ray.max_len - u_b_neg).max(0.0);
+        let b_pos = ray.current_len.min(max_b_pos).max(0.0);
+        let b_neg = ray.current_len.min(max_b_neg).max(0.0);
+
+        build_trimmed_beam(ray.origin, tangent, half_width, 0.0, 0.0, b_pos, b_neg)
+    }
+
+    /// Computes a zero-overlap aiming preview guide spanning cleanly from outer-wall-face to outer-wall-face.
+    pub fn preview_trimmed_beam(
+        &self,
+        origin: Pt,
+        angle_rad: f32,
+        half_width: f32,
+    ) -> Option<TrimmedBeam> {
+        let (hit_a, hit_b) = self.preview_chord(origin, angle_rad)?;
+        let seg = canonical_wall_seg(hit_b, hit_a);
+        let dx = seg.b[0] - seg.a[0];
+        let dy = seg.b[1] - seg.a[1];
+        let len = dx.hypot(dy);
+        if len <= 1e-4 {
+            return None;
+        }
+        let tangent = [dx / len, dy / len];
+        let normal = [-tangent[1], tangent[0]];
+
+        let (a_pos, a_neg) =
+            self.compute_pullback_at_point(seg.a, tangent, normal, half_width, None);
+        let (u_b_pos, u_b_neg) = self.compute_pullback_at_point(
+            seg.b,
+            [-tangent[0], -tangent[1]],
+            normal,
+            half_width,
+            None,
+        );
+        let b_pos = (len - u_b_pos).max(a_pos);
+        let b_neg = (len - u_b_neg).max(a_neg);
+
+        build_trimmed_beam(seg.a, tangent, half_width, a_pos, a_neg, b_pos, b_neg)
+    }
+
+    /// Computes how far along `in_dir` the `+normal` and `-normal` side edges (`±half_width`)
+    /// must be pulled back from endpoint `ep` so they sit flush against any border (`hw = 0`)
+    /// or parent player wall (`hw = VECTOR_WALL_HALF_THICK`) without overlap.
+    /// If `ep` is a free end in open space, returns `(0.0, 0.0)` (an exact 90-degree flat edge).
+    fn compute_pullback_at_point(
+        &self,
+        ep: Pt,
+        in_dir: Pt,
+        normal: Pt,
+        half_width: f32,
+        self_wall_idx: Option<usize>,
+    ) -> (f32, f32) {
+        let mut pull_pos = f32::NEG_INFINITY;
+        let mut pull_neg = f32::NEG_INFINITY;
+        let mut touched_any = false;
+
+        let mut apply_barrier = |bar: WallSeg, bar_hw: f32| {
+            let bdx = bar.b[0] - bar.a[0];
+            let bdy = bar.b[1] - bar.a[1];
+            let blen = bdx.hypot(bdy);
+            if blen <= 1e-5 {
+                return;
+            }
+            let bt = [bdx / blen, bdy / blen];
+            let mut m = [-bt[1], bt[0]];
+            let mut sin_phi = in_dir[0] * m[0] + in_dir[1] * m[1];
+            if sin_phi < 0.0 {
+                m = [-m[0], -m[1]];
+                sin_phi = -sin_phi;
+            }
+            // Ignore nearly-collinear segments (< ~12 deg)
+            if sin_phi < 0.20 {
+                return;
+            }
+            let denom = sin_phi.max(0.28);
+            let cos_phi = normal[0] * m[0] + normal[1] * m[1];
+
+            let t_pos = (bar_hw - half_width * cos_phi) / denom;
+            let t_neg = (bar_hw + half_width * cos_phi) / denom;
+            pull_pos = pull_pos.max(t_pos);
+            pull_neg = pull_neg.max(t_neg);
+            touched_any = true;
+        };
+
+        for &bseg in &self.border_walls {
+            let (d, _) = dist_and_closest_on_seg(ep, bseg.a, bseg.b);
+            if d <= 0.04 {
+                apply_barrier(bseg, 0.0);
+            }
+        }
+
+        for (j, &wseg) in self.player_walls.iter().enumerate() {
+            if Some(j) == self_wall_idx {
+                continue;
+            }
+            let (d, _) = dist_and_closest_on_seg(ep, wseg.a, wseg.b);
+            if d > 0.04 {
+                continue;
+            }
+            let d_ep_a = (ep[0] - wseg.a[0]).hypot(ep[1] - wseg.a[1]);
+            let d_ep_b = (ep[0] - wseg.b[0]).hypot(ep[1] - wseg.b[1]);
+            let at_other_tip = d_ep_a <= 0.05 || d_ep_b <= 0.05;
+
+            // Trim if `ep` hits the interior of `wseg`, or shares a tip with an earlier wall (`j < self_wall_idx`)
+            if !at_other_tip || self_wall_idx.is_none_or(|i| j < i) {
+                apply_barrier(wseg, VECTOR_WALL_HALF_THICK);
+            }
+        }
+
+        if touched_any {
+            (pull_pos, pull_neg)
+        } else {
+            (0.0, 0.0)
+        }
     }
 
     fn cast_to_nearest_wall(&self, origin: Pt, dir: Pt) -> Option<(f32, Pt)> {
@@ -225,7 +473,56 @@ impl PlanarArena {
     }
 }
 
-/// Exact circle-vs-capsule reflection against all anchored planar segments.
+/// Canonicalizes a wall segment's direction so `-normal` (`v_norm == 0`) always faces
+/// top-left in chamber coordinates (`+x` right, `+y` down), keeping 3D bevel highlights consistent.
+pub fn canonical_wall_seg(a: Pt, b: Pt) -> WallSeg {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let nx = -dy;
+    let ny = dx;
+    let sum = nx + ny;
+    if sum < -1e-6 || (sum.abs() <= 1e-6 && dx < 0.0) {
+        WallSeg { a: b, b: a }
+    } else {
+        WallSeg { a, b }
+    }
+}
+
+fn build_trimmed_beam(
+    origin: Pt,
+    tangent: Pt,
+    half_width: f32,
+    a_pos: f32,
+    a_neg: f32,
+    b_pos: f32,
+    b_neg: f32,
+) -> Option<TrimmedBeam> {
+    if (b_pos - a_pos) + (b_neg - a_neg) <= 1e-3 {
+        return None;
+    }
+    let mid_a = 0.5 * (a_pos + a_neg);
+    let mid_b = 0.5 * (b_pos + b_neg);
+    let da = 0.5 * (a_pos - a_neg);
+    let db = 0.5 * (b_pos - b_neg);
+
+    let start_mid = [
+        origin[0] + mid_a * tangent[0],
+        origin[1] + mid_a * tangent[1],
+    ];
+    let end_mid = [
+        origin[0] + mid_b * tangent[0],
+        origin[1] + mid_b * tangent[1],
+    ];
+    Some(TrimmedBeam {
+        start_mid,
+        end_mid,
+        half_width,
+        da,
+        db,
+    })
+}
+
+/// Exact circle-vs-90-degree-OBB reflection against all anchored planar segments.
 /// Returns `true` if the atom bounced off at least one sloped or boundary wall.
 pub fn reflect_circle_against_segments(
     pos: &mut Pt,
@@ -238,15 +535,14 @@ pub fn reflect_circle_against_segments(
 
     // 1. Outer border walls (half-thickness 0 so full [0..W, 0..H] interior is usable)
     for seg in border {
-        if resolve_single_segment(pos, vel, radius, seg.a, seg.b) {
+        if resolve_obb_segment(pos, vel, radius, seg.a, seg.b, 0.0) {
             bounced = true;
         }
     }
 
-    // 2. Player-anchored sloped wall bulkheads (capsule half-thickness VECTOR_WALL_HALF_THICK)
-    let combined_r = radius + VECTOR_WALL_HALF_THICK;
+    // 2. Player-anchored sloped wall bulkheads (exact 90-degree OBB with half-width VECTOR_WALL_HALF_THICK)
     for seg in walls {
-        if resolve_single_segment(pos, vel, combined_r, seg.a, seg.b) {
+        if resolve_obb_segment(pos, vel, radius, seg.a, seg.b, VECTOR_WALL_HALF_THICK) {
             bounced = true;
         }
     }
@@ -254,32 +550,116 @@ pub fn reflect_circle_against_segments(
     bounced
 }
 
-fn resolve_single_segment(pos: &mut Pt, vel: &mut Pt, min_dist: f32, a: Pt, b: Pt) -> bool {
-    let (dist, closest) = dist_and_closest_on_seg(*pos, a, b);
-    if dist >= min_dist {
+fn resolve_obb_segment(
+    pos: &mut Pt,
+    vel: &mut Pt,
+    radius: f32,
+    a: Pt,
+    b: Pt,
+    half_width: f32,
+) -> bool {
+    let (dist, closest, normal) = dist_and_closest_on_obb(*pos, a, b, half_width);
+    if dist >= radius {
         return false;
     }
 
-    let (nx, ny) = if dist > 1e-5 {
-        ((pos[0] - closest[0]) / dist, (pos[1] - closest[1]) / dist)
-    } else {
-        let dx = b[0] - a[0];
-        let dy = b[1] - a[1];
-        let len = (dx * dx + dy * dy).sqrt().max(1e-5);
-        (-dy / len, dx / len)
-    };
+    pos[0] = closest[0] + normal[0] * (radius + 1e-3);
+    pos[1] = closest[1] + normal[1] * (radius + 1e-3);
 
-    // Push circle out of capsule overlap
-    pos[0] = closest[0] + nx * (min_dist + 1e-3);
-    pos[1] = closest[1] + ny * (min_dist + 1e-3);
-
-    let v_dot_n = vel[0] * nx + vel[1] * ny;
+    let v_dot_n = vel[0] * normal[0] + vel[1] * normal[1];
     if v_dot_n < 0.0 {
-        vel[0] -= 2.0 * v_dot_n * nx;
-        vel[1] -= 2.0 * v_dot_n * ny;
+        vel[0] -= 2.0 * v_dot_n * normal[0];
+        vel[1] -= 2.0 * v_dot_n * normal[1];
         return true;
     }
     false
+}
+
+/// Distance, closest surface/box point, and outward unit normal from `p` to the
+/// 90-degree oriented bounding box `[0, |b - a|] x [-half_width, +half_width]`.
+pub fn dist_and_closest_on_obb(p: Pt, a: Pt, b: Pt, half_width: f32) -> (f32, Pt, Pt) {
+    if half_width <= 1e-6 {
+        let (dist, closest) = dist_and_closest_on_seg(p, a, b);
+        let normal = if dist > 1e-5 {
+            [(p[0] - closest[0]) / dist, (p[1] - closest[1]) / dist]
+        } else {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let len = dx.hypot(dy).max(1e-5);
+            [-dy / len, dx / len]
+        };
+        return (dist, closest, normal);
+    }
+
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len = abx.hypot(aby);
+    if len < 1e-6 {
+        let dx = p[0] - a[0];
+        let dy = p[1] - a[1];
+        let d = dx.hypot(dy);
+        let n = if d > 1e-5 {
+            [dx / d, dy / d]
+        } else {
+            [0.0, -1.0]
+        };
+        return (d, a, n);
+    }
+
+    let tx = abx / len;
+    let ty = aby / len;
+    let nx = -ty;
+    let ny = tx;
+
+    let rel_x = p[0] - a[0];
+    let rel_y = p[1] - a[1];
+    let lx = rel_x * tx + rel_y * ty;
+    let ly = rel_x * nx + rel_y * ny;
+
+    let cx = lx.clamp(0.0, len);
+    let cy = ly.clamp(-half_width, half_width);
+    let closest = [a[0] + cx * tx + cy * nx, a[1] + cx * ty + cy * ny];
+
+    let dx = p[0] - closest[0];
+    let dy = p[1] - closest[1];
+    let dist = dx.hypot(dy);
+    if dist > 1e-5 {
+        return (dist, closest, [dx / dist, dy / dist]);
+    }
+
+    // `p` is strictly inside the OBB: push out through nearest of the 4 perpendicular faces
+    let d_start = lx;
+    let d_end = len - lx;
+    let d_neg = ly + half_width;
+    let d_pos = half_width - ly;
+    let min_d = d_start.min(d_end).min(d_neg).min(d_pos);
+    if (min_d - d_pos).abs() <= 1e-5 {
+        (
+            0.0,
+            [
+                a[0] + cx * tx + half_width * nx,
+                a[1] + cx * ty + half_width * ny,
+            ],
+            [nx, ny],
+        )
+    } else if (min_d - d_neg).abs() <= 1e-5 {
+        (
+            0.0,
+            [
+                a[0] + cx * tx - half_width * nx,
+                a[1] + cx * ty - half_width * ny,
+            ],
+            [-nx, -ny],
+        )
+    } else if (min_d - d_start).abs() <= 1e-5 {
+        (0.0, [a[0] + cy * nx, a[1] + cy * ny], [-tx, -ty])
+    } else {
+        (
+            0.0,
+            [a[0] + len * tx + cy * nx, a[1] + len * ty + cy * ny],
+            [tx, ty],
+        )
+    }
 }
 
 pub fn dist_and_closest_on_seg(p: Pt, a: Pt, b: Pt) -> (f32, Pt) {
@@ -693,6 +1073,88 @@ mod tests {
             arena.captured_tris.len(),
             2,
             "4-vertex trapezoid should ear-clip into 2 triangles"
+        );
+    }
+
+    #[test]
+    fn collinear_merge_and_flush_90_degree_trims_eliminate_overlap() {
+        let mut arena = PlanarArena::new(28.0, 20.0);
+
+        // 1. Dual rays fired from (10.0, 10.0) at 45 deg (`╱`) merge into 1 unbroken WallSeg (zero mid-wall overlap)
+        arena.insert_or_merge_wall([10.0, 10.0], [20.0, 0.0]);
+        arena.insert_or_merge_wall([10.0, 10.0], [0.0, 20.0]);
+        assert_eq!(
+            arena.player_walls.len(),
+            1,
+            "Collinear opposite dual-ray halves must merge into a single unbroken WallSeg"
+        );
+
+        // 2. Perpendicular 135-deg (`╲`) wall hitting the 45-deg wall at (10.0, 10.0) from (15.0, 15.0)
+        // must trim back by exact 0.50 cells with a 90-degree flat edge (`da == 0.0`, `db == 0.0`)!
+        arena.insert_or_merge_wall([15.0, 15.0], [10.0, 10.0]);
+        assert_eq!(arena.player_walls.len(), 2);
+
+        let beam = arena
+            .trimmed_wall_beam(1, VECTOR_WALL_HALF_THICK)
+            .expect("Trimmed perpendicular T-junction stub should exist");
+        assert!(
+            beam.da.abs() < 1e-4 && beam.db.abs() < 1e-4,
+            "Both free origin end and 90-deg T-junction end must have exact 90-deg corners (da={}, db={})",
+            beam.da,
+            beam.db
+        );
+
+        // Verify the trimmed end midpoint sits at perpendicular distance 0.50 from Wall 0's centerline (zero overlap!)
+        let w0 = arena.player_walls[0];
+        let (d_start, _) = dist_and_closest_on_seg(beam.start_mid, w0.a, w0.b);
+        let (d_end, _) = dist_and_closest_on_seg(beam.end_mid, w0.a, w0.b);
+        let min_end_dist = d_start.min(d_end);
+        assert!(
+            (min_end_dist - VECTOR_WALL_HALF_THICK).abs() < 1e-3,
+            "Expected T-junction end flush at outer wall face ({VECTOR_WALL_HALF_THICK}), got {min_end_dist}"
+        );
+
+        // 3. Free-angle (horizontal) wall hitting the 45-deg wall cleanly at (12.0, 8.0) from (18.0, 8.0):
+        // BOTH trimmed corners at the junction must lie strictly on Wall 0's outer face (dist == 0.50)!
+        arena.insert_or_merge_wall([18.0, 8.0], [12.0, 8.0]);
+        let angled = arena
+            .trimmed_wall_beam(2, VECTOR_WALL_HALF_THICK)
+            .expect("Angled T-junction beam should exist");
+        let dx = angled.end_mid[0] - angled.start_mid[0];
+        let dy = angled.end_mid[1] - angled.start_mid[1];
+        let len = dx.hypot(dy);
+        let t = [dx / len, dy / len];
+        let n = [-t[1], t[0]];
+
+        let (corner_pos, corner_neg) = if (angled.start_mid[0] - 12.0).abs() < 2.0 {
+            (
+                [
+                    angled.start_mid[0] + angled.da * t[0] + angled.half_width * n[0],
+                    angled.start_mid[1] + angled.da * t[1] + angled.half_width * n[1],
+                ],
+                [
+                    angled.start_mid[0] - angled.da * t[0] - angled.half_width * n[0],
+                    angled.start_mid[1] - angled.da * t[1] - angled.half_width * n[1],
+                ],
+            )
+        } else {
+            (
+                [
+                    angled.end_mid[0] + angled.db * t[0] + angled.half_width * n[0],
+                    angled.end_mid[1] + angled.db * t[1] + angled.half_width * n[1],
+                ],
+                [
+                    angled.end_mid[0] - angled.db * t[0] - angled.half_width * n[0],
+                    angled.end_mid[1] - angled.db * t[1] - angled.half_width * n[1],
+                ],
+            )
+        };
+        let (dc_pos, _) = dist_and_closest_on_seg(corner_pos, w0.a, w0.b);
+        let (dc_neg, _) = dist_and_closest_on_seg(corner_neg, w0.a, w0.b);
+        assert!(
+            (dc_pos - VECTOR_WALL_HALF_THICK).abs() < 1e-3
+                && (dc_neg - VECTOR_WALL_HALF_THICK).abs() < 1e-3,
+            "Both angled junction corners must touch Wall 0 outer face without overlap: ({dc_pos}, {dc_neg})"
         );
     }
 }

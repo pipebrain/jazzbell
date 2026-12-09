@@ -1,4 +1,4 @@
-// Instanced 2.5D Modern + Grid-Free SDF Capsule Walls + Triangulated Polygon Fill WGSL shader (v0.0.5).
+// Instanced 2.5D Modern + 90-Degree Zero-Overlap Planar Vector Beams + Triangulated Polygon Fill WGSL shader (v0.0.7).
 
 @group(0) @binding(0) var atlas_tex: texture_2d<f32>;
 @group(0) @binding(1) var atlas_sampler: sampler;
@@ -51,28 +51,41 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
     );
     let c = corners[vid];
 
-    // kind == 8: Arbitrary-angle isotropic SDF capsule wall / laser segment from NDC rect.xy to rect.zw
-    if (kind == 8) {
-        let style = inst.extra.y;
-        let hw = inst.extra.z;
-        let aspect = max(0.1, inst.extra.w);
+    // kind == 8, 11, 12, 13: Zero-overlap 90-degree OBB / flush-trimmed sloped beam in chamber grid coordinates
+    if (kind == 8 || (kind >= 11 && kind <= 13)) {
+        let hw = max(1e-4, inst.extra.y);
+        let da = inst.extra.z;
+        let db = inst.extra.w;
 
-        let pa = vec2<f32>(inst.rect.x * aspect, inst.rect.y);
-        let pb = vec2<f32>(inst.rect.z * aspect, inst.rect.w);
-        let delta = pb - pa;
-        let seg_len = max(1e-4, length(delta));
-        let tangent = delta / seg_len;
+        let s = inst.rect.xy;
+        let e = inst.rect.zw;
+        let delta = e - s;
+        let mid_len = length(delta);
+        let tangent = select(vec2<f32>(1.0, 0.0), delta / max(1e-5, mid_len), mid_len > 1e-5);
         let normal = vec2<f32>(-tangent.y, tangent.x);
 
-        let along = mix(-hw, seg_len + hw, c.x);
-        let across = mix(-hw, hw, c.y);
-        let iso = pa + tangent * along + normal * across;
+        let side = c.y * 2.0 - 1.0;
+        let along_start = side * da;
+        let along_end = mid_len + side * db;
+        let along = mix(along_start, along_end, c.x);
+        let across = side * hw;
+
+        let grid_p = s + tangent * along + normal * across;
+        let ndc_p = vec2<f32>(-1.0 + grid_p.x * (2.0 / 28.0), 1.0 - grid_p.y * (2.0 / 20.0));
+
+        let inv_start_scale = 1.0 / sqrt(1.0 + (da / hw) * (da / hw));
+        let inv_end_scale = 1.0 / sqrt(1.0 + (db / hw) * (db / hw));
 
         var out: VertexOutput;
-        out.clip_pos = vec4<f32>(iso.x / aspect, iso.y, 0.0, 1.0);
-        out.uv = vec2<f32>(along, across);
+        out.clip_pos = vec4<f32>(ndc_p.x, ndc_p.y, 0.0, 1.0);
+        out.uv = vec2<f32>(along, side);
         out.color = inst.color;
-        out.extra = vec4<f32>(8.0, style, hw, seg_len);
+        out.extra = vec4<f32>(
+            f32(kind),
+            hw,
+            (along - along_start) * inv_start_scale,
+            (along_end - along) * inv_end_scale,
+        );
         return out;
     }
 
@@ -91,6 +104,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let atlas_uv = vec2<f32>(in.extra.z + in.uv.x * 0.125, in.extra.w + in.uv.y * 0.25);
     let atlas_sample = textureSample(atlas_tex, atlas_sampler, atlas_uv);
+    let side_fw = clamp(fwidth(in.uv.y), 1e-3, 0.18);
 
     let kind = i32(round(in.extra.x));
     let phase = in.extra.y;
@@ -112,57 +126,49 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(mix(c0, c1, stripe), 1.0);
     }
 
-    // 8: Sub-pixel anti-aliased SDF capsule wall / growing sloped beam / halo / ghost guide
-    // Matches the exact 1.0-cell width and beveled metallic-cyan / plasma style of 2-Way, Quad & Chaos.
+    // 8: Modern 90-degree zero-overlap beveled sloped wall bulkhead (exact match to kind == 2)
     if (kind == 8) {
-        let style = in.extra.y;
-        let hw = max(1e-5, in.extra.z);
-        let seg_len = in.extra.w;
-        let clamped_x = clamp(in.uv.x, 0.0, seg_len);
-        let dist = length(vec2<f32>(in.uv.x - clamped_x, in.uv.y));
-        let norm_d = dist / hw;
-        if (norm_d > 1.0) {
-            discard;
-        }
-        let edge_aa = 1.0 - smoothstep(0.93, 1.0, norm_d);
+        let side_aa = 1.0 - smoothstep(1.0 - side_fw, 1.0, abs(in.uv.y));
+        let u_panel = in.uv.x - floor(in.uv.x);
+        let v_norm = clamp(in.uv.y * 0.5 + 0.5, 0.0, 1.0);
+        let bevel_tl = (1.0 - u_panel) * 0.35 + (1.0 - v_norm) * 0.35;
+        let edge_side = 0.5 * (1.0 - abs(in.uv.y));
+        let edge_panel = min(u_panel, 1.0 - u_panel);
+        let edge_ends = min(in.extra.z, in.extra.w);
+        let edge = min(min(edge_side, edge_panel), edge_ends);
+        let rim = 1.0 - smoothstep(0.0, 0.12, edge);
+        let core = vec3<f32>(0.09, 0.28, 0.44) + vec3<f32>(0.08, 0.24, 0.34) * bevel_tl;
+        let lit = mix(core, vec3<f32>(0.22, 0.78, 0.96), rim * 0.55);
+        return vec4<f32>(lit, side_aa);
+    }
 
-        // style == 0.0: Modern anchored solid sloped wall (exact rotated match to kind == 2!)
-        if (style < 0.5) {
-            let u_panel = fract(max(0.0, in.uv.x) / (2.0 * hw));
-            let v_norm = clamp(in.uv.y / hw * 0.5 + 0.5, 0.0, 1.0);
-            let bevel_tl = (1.0 - u_panel) * 0.35 + (1.0 - v_norm) * 0.35;
-            let edge_across = 0.5 * (1.0 - norm_d);
-            let edge_panel = min(u_panel, 1.0 - u_panel);
-            let edge = min(edge_across, edge_panel);
-            let rim = 1.0 - smoothstep(0.0, 0.12, edge);
-            let core = vec3<f32>(0.09, 0.28, 0.44) + vec3<f32>(0.08, 0.24, 0.34) * bevel_tl;
-            let lit = mix(core, vec3<f32>(0.22, 0.78, 0.96), rim * 0.55);
-            return vec4<f32>(lit, edge_aa);
+    // 12: Classic / Original Win3.1 beveled #C0C0C0 silver bulkhead (90-degree corners, zero overlap)
+    if (kind == 12) {
+        let side_aa = 1.0 - smoothstep(1.0 - side_fw, 1.0, abs(in.uv.y));
+        let u_panel = in.uv.x - floor(in.uv.x);
+        let v_norm = clamp(in.uv.y * 0.5 + 0.5, 0.0, 1.0);
+        var col = vec3<f32>(0.753, 0.753, 0.753);
+        if (v_norm < 0.14 || u_panel < 0.10 || in.extra.z < 0.10) {
+            col = vec3<f32>(0.98, 0.98, 0.98);
+        } else if (v_norm > 0.84 || u_panel > 0.90 || in.extra.w < 0.10) {
+            col = vec3<f32>(0.50, 0.50, 0.52);
         }
+        return vec4<f32>(col, side_aa);
+    }
 
-        // style == 2.0: Classic/Original Win3.1 beveled #C0C0C0 silver bulkhead (1.0-cell width)
-        if (style > 1.5 && style < 2.5) {
-            let u_panel = fract(max(0.0, in.uv.x) / (2.0 * hw));
-            let v_norm = clamp(in.uv.y / hw * 0.5 + 0.5, 0.0, 1.0);
-            var col = vec3<f32>(0.753, 0.753, 0.753);
-            if (v_norm < 0.14 || u_panel < 0.10) {
-                col = vec3<f32>(0.98, 0.98, 0.98);
-            } else if (v_norm > 0.84 || u_panel > 0.90) {
-                col = vec3<f32>(0.50, 0.50, 0.52);
-            }
-            return vec4<f32>(col, edge_aa);
-        }
-
-        // style == 3.0: Outer soft neon glow halo around growing beam (exact match to kind == 5 halo)
-        if (style >= 2.5) {
-            let falloff = pow(max(0.0, 1.0 - norm_d), 1.8);
-            return vec4<f32>(in.color.rgb, in.color.a * falloff);
-        }
-
-        // style == 1.0: Solid growing plasma core & uniform preview guide (exact match to kind == 3!)
-        let hot_core = 1.0 - smoothstep(0.0, 0.36, norm_d);
+    // 11: 90-degree flat-ended growing plasma beam core & aiming preview guide (exact match to kind == 3)
+    if (kind == 11) {
+        let norm_y = abs(in.uv.y);
+        let side_aa = 1.0 - smoothstep(1.0 - side_fw, 1.0, norm_y);
+        let hot_core = 1.0 - smoothstep(0.0, 0.36, norm_y);
         let neon = mix(in.color.rgb, vec3<f32>(0.95, 1.0, 1.0), hot_core * 0.85);
-        return vec4<f32>(neon, in.color.a * edge_aa);
+        return vec4<f32>(neon, in.color.a * side_aa);
+    }
+
+    // 13: 90-degree flat-ended outer plasma glow halo (zero overlap at dual-ray origin or target wall)
+    if (kind == 13) {
+        let falloff = pow(max(0.0, 1.0 - abs(in.uv.y)), 1.8);
+        return vec4<f32>(in.color.rgb, in.color.a * falloff);
     }
 
     // 0: Modern active chamber grid cell

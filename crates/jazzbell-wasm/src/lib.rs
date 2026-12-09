@@ -10,6 +10,8 @@ use bytemuck::{Pod, Zeroable};
 use jazzbell_extract::{BinaryFormat, DecodedBitmap, ExtractedWave, extract_from_bytes};
 #[cfg(target_arch = "wasm32")]
 use jazzbell_sim::Cell;
+#[cfg(target_arch = "wasm32")]
+use jazzbell_sim::planar::{TrimmedBeam, VECTOR_WALL_HALF_THICK};
 use jazzbell_sim::{Chamber, Orientation, PhysicsMode, SimEvent, SplitterMode};
 use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
@@ -1132,14 +1134,25 @@ impl JazzBellEngine {
         let rows = self.chamber.rows as f32;
         let cw = 2.0 / cols;
         let ch = 2.0 / rows;
-        let screen_aspect =
-            self.gpu.config.width.max(1) as f32 / self.gpu.config.height.max(1) as f32;
         let use_planar = self.chamber.splitter_mode.uses_planar_vector();
 
         let to_ndc = |gx: f32, gy: f32, gw: f32, gh: f32| -> [f32; 4] {
             [-1.0 + gx * cw, 1.0 - gy * ch, gw * cw, gh * ch]
         };
         let pt_ndc = |p: [f32; 2]| -> [f32; 2] { [-1.0 + p[0] * cw, 1.0 - p[1] * ch] };
+        let push_trimmed =
+            |out: &mut Vec<GpuInstance>, tb: TrimmedBeam, kind: f32, color: [f32; 4]| {
+                out.push(GpuInstance {
+                    rect: [
+                        tb.start_mid[0],
+                        tb.start_mid[1],
+                        tb.end_mid[0],
+                        tb.end_mid[1],
+                    ],
+                    color,
+                    extra: [kind, tb.half_width, tb.da, tb.db],
+                });
+            };
 
         let mut tiles = Vec::with_capacity(self.chamber.cols * self.chamber.rows + 64);
         let mut fg = Vec::with_capacity(256);
@@ -1207,21 +1220,20 @@ impl JazzBellEngine {
                 });
             }
 
-            // Smooth 1.0-cell wide SDF bulkheads matching 2-Way / Quad / Chaos wall thickness & style
-            let wall_hw_iso = 0.50 * ch;
-            let wall_style = if self.edition == VisualEdition::Modern {
-                0.0
+            // 1.0-cell wide 90-degree zero-overlap OBB bulkheads matching 2-Way / Quad / Chaos
+            let wall_kind = if self.edition == VisualEdition::Modern {
+                8.0
             } else {
-                2.0
+                12.0
             };
-            for seg in &self.chamber.planar.player_walls {
-                let a = pt_ndc(seg.a);
-                let b = pt_ndc(seg.b);
-                fg.push(GpuInstance {
-                    rect: [a[0], a[1], b[0], b[1]],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    extra: [8.0, wall_style, wall_hw_iso, screen_aspect],
-                });
+            for idx in 0..self.chamber.planar.player_walls.len() {
+                if let Some(tb) = self
+                    .chamber
+                    .planar
+                    .trimmed_wall_beam(idx, VECTOR_WALL_HALF_THICK)
+                {
+                    push_trimmed(&mut fg, tb, wall_kind, [1.0, 1.0, 1.0, 1.0]);
+                }
             }
         }
 
@@ -1243,16 +1255,13 @@ impl JazzBellEngine {
         {
             if use_planar {
                 let angle = self.chamber.active_vector_angle_rad();
-                if let Some((hit_a, hit_b)) = self.chamber.planar.preview_chord([gx, gy], angle) {
-                    let na = pt_ndc(hit_a);
-                    let nb = pt_ndc(hit_b);
-                    // Exact 0.24-cell wide uniform cyan guide + 0.70x0.70 amber reticle matching 2-Way / Quad / Chaos!
-                    let guide_hw = 0.12 * ch;
-                    fg.push(GpuInstance {
-                        rect: [nb[0], nb[1], na[0], na[1]],
-                        color: [0.0, 0.94, 1.0, 0.24],
-                        extra: [8.0, 1.0, guide_hw, screen_aspect],
-                    });
+                if let Some(tb) = self
+                    .chamber
+                    .planar
+                    .preview_trimmed_beam([gx, gy], angle, 0.12)
+                {
+                    // Exact 0.24-cell wide zero-overlap cyan guide + 0.70x0.70 amber reticle
+                    push_trimmed(&mut fg, tb, 11.0, [0.0, 0.94, 1.0, 0.24]);
                     fg.push(GpuInstance {
                         rect: to_ndc(gx - 0.35, gy - 0.35, 0.70, 0.70),
                         color: [1.0, 0.76, 0.05, 0.85],
@@ -1313,31 +1322,28 @@ impl JazzBellEngine {
             }
         }
 
-        // 4. Active growing wall-splitter rays (matching 0.84-cell plasma core + 1.36-cell halo across all modes!)
+        // 4. Active growing wall-splitter rays (90-degree flat ends, zero overlap at origin or target walls)
         if use_planar {
-            let halo_hw = 0.68 * ch;
-            let core_hw = 0.42 * ch;
             for vray in &self.chamber.planar.active_rays {
-                let no = pt_ndc(vray.origin);
-                let nt = pt_ndc(vray.tip());
                 let col = match (self.edition, vray.side) {
                     (VisualEdition::Modern, 0) => [0.10, 0.94, 1.0, 0.96],
                     (VisualEdition::Modern, _) => [1.0, 0.72, 0.12, 0.96],
                     (_, 0) => [0.88, 0.04, 0.14, 0.98],
                     (_, _) => [0.08, 0.28, 0.88, 0.98],
                 };
-                // Outer 1.36-cell soft plasma halo (style 3.0)
-                fg.push(GpuInstance {
-                    rect: [no[0], no[1], nt[0], nt[1]],
-                    color: [col[0], col[1], col[2], 0.24],
-                    extra: [8.0, 3.0, halo_hw, screen_aspect],
-                });
-                // Solid 0.84-cell plasma beam core (style 1.0)
-                fg.push(GpuInstance {
-                    rect: [no[0], no[1], nt[0], nt[1]],
-                    color: col,
-                    extra: [8.0, 1.0, core_hw, screen_aspect],
-                });
+                if self.edition == VisualEdition::Modern
+                    && let Some(halo_tb) = self.chamber.planar.trimmed_active_ray_beam(vray, 0.68)
+                {
+                    push_trimmed(&mut fg, halo_tb, 13.0, [col[0], col[1], col[2], 0.24]);
+                }
+                let core_hw = if self.edition == VisualEdition::Modern {
+                    0.42
+                } else {
+                    0.50
+                };
+                if let Some(core_tb) = self.chamber.planar.trimmed_active_ray_beam(vray, core_hw) {
+                    push_trimmed(&mut fg, core_tb, 11.0, col);
+                }
             }
         } else {
             for ray in &self.chamber.rays {

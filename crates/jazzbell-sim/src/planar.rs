@@ -114,7 +114,7 @@ impl PlanarArena {
 
     pub fn is_point_in_active_space(&self, p: Pt) -> bool {
         let border_margin = 0.35;
-        let wall_margin = VECTOR_WALL_HALF_THICK + 0.04;
+        let wall_margin = VECTOR_WALL_HALF_THICK + 0.02;
         if p[0] <= border_margin
             || p[1] <= border_margin
             || p[0] >= self.width - border_margin
@@ -128,31 +128,144 @@ impl PlanarArena {
             }
         }
         for seg in &self.player_walls {
-            let (dist, _) = dist_and_closest_on_seg(p, seg.a, seg.b);
-            if dist <= wall_margin {
+            let (dist, _, _) = dist_and_closest_on_obb(p, seg.a, seg.b, wall_margin);
+            if dist <= 1e-4 {
                 return false;
             }
         }
         true
     }
 
-    /// Computes preview ray endpoints `(hit_pos_dir, hit_pos_neg_dir)` for the aiming laser sight.
-    pub fn preview_chord(&self, origin: Pt, angle_rad: f32) -> Option<(Pt, Pt)> {
-        if !self.is_point_in_active_space(origin) {
+    /// Option A Auto-Flush Launch Origin Resolver:
+    /// Rejects clicks inside captured regions or directly on solid wall bricks (`dist <= 0.52`),
+    /// and nudges active-space clicks within `(0.52 .. 1.003)` cells of a parallel/near-parallel
+    /// wall out to `1.003` cells so the new `1.0`-cell wall runs flush edge-to-edge with zero overlap.
+    pub fn resolve_launch_origin(&self, raw: Pt, angle_rad: f32) -> Option<Pt> {
+        let click_border = 0.18;
+        if raw[0] <= click_border
+            || raw[1] <= click_border
+            || raw[0] >= self.width - click_border
+            || raw[1] >= self.height - click_border
+        {
             return None;
         }
+        for poly in &self.captured_polys {
+            if point_in_polygon(raw, poly) {
+                return None;
+            }
+        }
+        let solid_brick_hw = VECTOR_WALL_HALF_THICK + 0.02;
+        for seg in &self.player_walls {
+            let (dist, _, _) = dist_and_closest_on_obb(raw, seg.a, seg.b, solid_brick_hw);
+            if dist <= 1e-4 {
+                return None;
+            }
+        }
+
+        let dir = [angle_rad.cos(), angle_rad.sin()];
+        let parallel_clearance = 2.0 * VECTOR_WALL_HALF_THICK + 3e-3;
+        let angled_clearance = VECTOR_WALL_HALF_THICK + 0.05;
+
+        let min_x = if dir[0].abs() < 0.35 {
+            VECTOR_WALL_HALF_THICK + 2e-3
+        } else {
+            0.35
+        };
+        let min_y = if dir[1].abs() < 0.35 {
+            VECTOR_WALL_HALF_THICK + 2e-3
+        } else {
+            0.35
+        };
+
+        let mut p = [
+            raw[0].clamp(min_x, self.width - min_x),
+            raw[1].clamp(min_y, self.height - min_y),
+        ];
+
+        for _ in 0..3 {
+            for seg in &self.player_walls {
+                let sdx = seg.b[0] - seg.a[0];
+                let sdy = seg.b[1] - seg.a[1];
+                let slen = sdx.hypot(sdy);
+                if slen <= 1e-5 {
+                    continue;
+                }
+                let tw = [sdx / slen, sdy / slen];
+                let sin_phi = cross2(dir, tw).abs();
+                let req = if sin_phi < 0.35 {
+                    parallel_clearance
+                } else {
+                    angled_clearance
+                };
+
+                let (dist, closest) = dist_and_closest_on_seg(p, seg.a, seg.b);
+                if dist < req {
+                    let away = if dist > 1e-5 {
+                        [(p[0] - closest[0]) / dist, (p[1] - closest[1]) / dist]
+                    } else {
+                        [-tw[1], tw[0]]
+                    };
+                    p = [closest[0] + away[0] * req, closest[1] + away[1] * req];
+                }
+            }
+            p[0] = p[0].clamp(min_x, self.width - min_x);
+            p[1] = p[1].clamp(min_y, self.height - min_y);
+        }
+
+        // Final verification: reject if squeezed into an impossible < 2-cell parallel pinch or captured region
+        if p[0] < min_x - 1e-3
+            || p[1] < min_y - 1e-3
+            || p[0] > self.width - min_x + 1e-3
+            || p[1] > self.height - min_y + 1e-3
+        {
+            return None;
+        }
+        for poly in &self.captured_polys {
+            if point_in_polygon(p, poly) {
+                return None;
+            }
+        }
+        for seg in &self.player_walls {
+            let sdx = seg.b[0] - seg.a[0];
+            let sdy = seg.b[1] - seg.a[1];
+            let slen = sdx.hypot(sdy);
+            if slen <= 1e-5 {
+                continue;
+            }
+            let tw = [sdx / slen, sdy / slen];
+            let sin_phi = cross2(dir, tw).abs();
+            let req = if sin_phi < 0.35 {
+                2.0 * VECTOR_WALL_HALF_THICK
+            } else {
+                VECTOR_WALL_HALF_THICK + 0.03
+            };
+            let (dist, _) = dist_and_closest_on_seg(p, seg.a, seg.b);
+            if dist < req - 1e-3 {
+                return None;
+            }
+        }
+
+        Some(p)
+    }
+
+    /// Computes preview ray endpoints `(snapped_origin, hit_pos_dir, hit_pos_neg_dir)` for the aiming laser sight.
+    pub fn preview_chord(&self, raw_origin: Pt, angle_rad: f32) -> Option<(Pt, Pt, Pt)> {
+        let origin = self.resolve_launch_origin(raw_origin, angle_rad)?;
         let dir_pos = [angle_rad.cos(), angle_rad.sin()];
         let dir_neg = [-dir_pos[0], -dir_pos[1]];
         let (_, hit_a) = self.cast_to_nearest_wall(origin, dir_pos)?;
         let (_, hit_b) = self.cast_to_nearest_wall(origin, dir_neg)?;
-        Some((hit_a, hit_b))
+        Some((origin, hit_a, hit_b))
     }
 
-    /// Spawns two opposite continuous rays at `angle_rad` from `origin`.
-    pub fn fire_sloped_wall(&mut self, origin: Pt, angle_rad: f32) -> bool {
-        if !self.active_rays.is_empty() || !self.is_point_in_active_space(origin) {
+    /// Spawns two opposite continuous rays at `angle_rad` from auto-flush-snapped `origin`.
+    pub fn fire_sloped_wall(&mut self, raw_origin: Pt, angle_rad: f32) -> bool {
+        if !self.active_rays.is_empty() {
             return false;
         }
+        let Some(origin) = self.resolve_launch_origin(raw_origin, angle_rad) else {
+            return false;
+        };
 
         let dir_pos = [angle_rad.cos(), angle_rad.sin()];
         let dir_neg = [-dir_pos[0], -dir_pos[1]];
@@ -297,14 +410,15 @@ impl PlanarArena {
         build_trimmed_beam(ray.origin, tangent, half_width, 0.0, 0.0, b_pos, b_neg)
     }
 
-    /// Computes a zero-overlap aiming preview guide spanning cleanly from outer-wall-face to outer-wall-face.
+    /// Computes a zero-overlap aiming preview guide and snapped reticle origin spanning cleanly
+    /// from outer-wall-face to outer-wall-face.
     pub fn preview_trimmed_beam(
         &self,
-        origin: Pt,
+        raw_origin: Pt,
         angle_rad: f32,
         half_width: f32,
-    ) -> Option<TrimmedBeam> {
-        let (hit_a, hit_b) = self.preview_chord(origin, angle_rad)?;
+    ) -> Option<(Pt, TrimmedBeam)> {
+        let (origin, hit_a, hit_b) = self.preview_chord(raw_origin, angle_rad)?;
         let seg = canonical_wall_seg(hit_b, hit_a);
         let dx = seg.b[0] - seg.a[0];
         let dy = seg.b[1] - seg.a[1];
@@ -327,13 +441,16 @@ impl PlanarArena {
         let b_pos = (len - u_b_pos).max(a_pos);
         let b_neg = (len - u_b_neg).max(a_neg);
 
-        build_trimmed_beam(seg.a, tangent, half_width, a_pos, a_neg, b_pos, b_neg)
+        let tb = build_trimmed_beam(seg.a, tangent, half_width, a_pos, a_neg, b_pos, b_neg)?;
+        Some((origin, tb))
     }
 
     /// Computes how far along `in_dir` the `+normal` and `-normal` side edges (`±half_width`)
     /// must be pulled back from endpoint `ep` so they sit flush against any border (`hw = 0`)
     /// or parent player wall (`hw = VECTOR_WALL_HALF_THICK`) without overlap.
-    /// If `ep` is a free end in open space, returns `(0.0, 0.0)` (an exact 90-degree flat edge).
+    /// At degree-2 L-corners where two surviving wall segments meet endpoint-to-endpoint,
+    /// the earlier wall (`i < j`) extends by `-half_width` while the later wall (`j > i`)
+    /// pulls back by `+half_width`, forming a closed 90-degree lap joint with zero overlap or corner gap.
     fn compute_pullback_at_point(
         &self,
         ep: Pt,
@@ -345,6 +462,9 @@ impl PlanarArena {
         let mut pull_pos = f32::NEG_INFINITY;
         let mut pull_neg = f32::NEG_INFINITY;
         let mut touched_any = false;
+        let mut touched_border_or_interior = false;
+        let mut earlier_tip_count = 0usize;
+        let mut later_tips: Vec<WallSeg> = Vec::new();
 
         let mut apply_barrier = |bar: WallSeg, bar_hw: f32| {
             let bdx = bar.b[0] - bar.a[0];
@@ -377,6 +497,7 @@ impl PlanarArena {
         for &bseg in &self.border_walls {
             let (d, _) = dist_and_closest_on_seg(ep, bseg.a, bseg.b);
             if d <= 0.04 {
+                touched_border_or_interior = true;
                 apply_barrier(bseg, 0.0);
             }
         }
@@ -393,10 +514,24 @@ impl PlanarArena {
             let d_ep_b = (ep[0] - wseg.b[0]).hypot(ep[1] - wseg.b[1]);
             let at_other_tip = d_ep_a <= 0.05 || d_ep_b <= 0.05;
 
-            // Trim if `ep` hits the interior of `wseg`, or shares a tip with an earlier wall (`j < self_wall_idx`)
-            if !at_other_tip || self_wall_idx.is_none_or(|i| j < i) {
+            if !at_other_tip {
+                touched_border_or_interior = true;
                 apply_barrier(wseg, VECTOR_WALL_HALF_THICK);
+            } else if self_wall_idx.is_none_or(|i| j < i) {
+                earlier_tip_count += 1;
+                apply_barrier(wseg, VECTOR_WALL_HALF_THICK);
+            } else {
+                later_tips.push(wseg);
             }
+        }
+
+        // Degree-2 L-corner primary owner: extend cleanly across the corner box (`-VECTOR_WALL_HALF_THICK`)
+        if !touched_border_or_interior
+            && earlier_tip_count == 0
+            && later_tips.len() == 1
+            && self_wall_idx.is_some()
+        {
+            apply_barrier(later_tips[0], -VECTOR_WALL_HALF_THICK);
         }
 
         if touched_any {
@@ -428,48 +563,224 @@ impl PlanarArena {
     }
 
     /// Recomputes enclosed polygon faces after one or more sloped rays anchor,
-    /// capturing all faces that contain zero atoms and updating ear-clipped triangles.
+    /// capturing all faces that contain zero atoms, dissolving any interior wall
+    /// sub-segments buried between two captured regions so adjacent pockets merge
+    /// into one continuous void, and updating ear-clipped triangles.
     /// Returns the newly increased captured area (in grid-cell-squared units).
     pub fn recompute_captured_regions(&mut self, atom_positions: &[Pt]) -> f32 {
         let prev_ratio = self.cleared_ratio;
-        let faces = extract_interior_faces(&self.border_walls, &self.player_walls);
+        let mut faces = extract_interior_faces(&self.border_walls, &self.player_walls);
         if faces.is_empty() {
             return 0.0;
         }
 
-        let total_area = (self.width * self.height).max(1.0);
-        let mut active_area = 0.0f32;
-        let mut new_captured_polys = Vec::new();
-        let mut new_captured_tris = Vec::new();
-
-        for poly in faces {
-            let area = polygon_signed_area(&poly).abs();
-            if area < 0.02 {
-                continue;
+        let partition_faces = |face_list: Vec<Vec<Pt>>| -> (f32, Vec<Vec<Pt>>, Vec<Vec<Pt>>) {
+            let mut active_area = 0.0f32;
+            let mut active_polys = Vec::new();
+            let mut captured_polys = Vec::new();
+            for poly in face_list {
+                let area = polygon_signed_area(&poly).abs();
+                if area < 0.01 {
+                    continue;
+                }
+                let has_atom = atom_positions.iter().any(|&ap| point_in_polygon(ap, &poly));
+                if has_atom {
+                    active_area += area;
+                    active_polys.push(poly);
+                } else {
+                    captured_polys.push(poly);
+                }
             }
+            (active_area, active_polys, captured_polys)
+        };
 
-            let centroid = polygon_centroid(&poly);
-            let was_already_captured = self
-                .captured_polys
-                .iter()
-                .any(|old| point_in_polygon(centroid, old));
+        let (mut active_area, active_polys, mut new_captured_polys) = partition_faces(faces);
 
-            let has_atom = !was_already_captured
-                && atom_positions.iter().any(|&ap| point_in_polygon(ap, &poly));
-
-            if has_atom {
-                active_area += area;
-            } else {
-                let tris = triangulate_polygon(&poly);
-                new_captured_tris.extend(tris);
-                new_captured_polys.push(poly);
+        // Dissolve any player-wall sub-segment that no longer borders an active polygon
+        // (i.e. captured void on both sides), then re-extract faces so adjacent pockets fuse!
+        if !active_polys.is_empty() && self.prune_buried_player_walls(&active_polys) {
+            faces = extract_interior_faces(&self.border_walls, &self.player_walls);
+            if !faces.is_empty() {
+                let (re_area, _, re_captured) = partition_faces(faces);
+                active_area = re_area;
+                new_captured_polys = re_captured;
             }
         }
 
+        let mut new_captured_tris = Vec::new();
+        for poly in &new_captured_polys {
+            new_captured_tris.extend(triangulate_polygon(poly));
+        }
+
+        let total_area = (self.width * self.height).max(1.0);
         self.captured_polys = new_captured_polys;
         self.captured_tris = new_captured_tris;
         self.cleared_ratio = (1.0 - (active_area / total_area)).clamp(0.0, 1.0);
         ((self.cleared_ratio - prev_ratio).max(0.0)) * total_area
+    }
+
+    /// Splits `player_walls` at all intersections/T-junctions, drops every sub-segment
+    /// whose both sides lie outside `active_polys` (buried inside captured void), and
+    /// re-merges collinear contiguous surviving pieces. Returns `true` if any sub-segment dissolved.
+    fn prune_buried_player_walls(&mut self, active_polys: &[Vec<Pt>]) -> bool {
+        if self.player_walls.is_empty() || active_polys.is_empty() {
+            return false;
+        }
+
+        let mut raw_segs: Vec<WallSeg> = Vec::with_capacity(4 + self.player_walls.len());
+        raw_segs.extend_from_slice(&self.border_walls);
+        raw_segs.extend_from_slice(&self.player_walls);
+
+        let n = raw_segs.len();
+        let mut splits: Vec<Vec<f32>> = vec![vec![0.0, 1.0]; n];
+
+        for i in 4..n {
+            let si = raw_segs[i];
+            let len_i_sq = (si.b[0] - si.a[0]).powi(2) + (si.b[1] - si.a[1]).powi(2);
+            if len_i_sq < 1e-7 {
+                continue;
+            }
+            for (j, sj) in raw_segs.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                if let Some((ti, _)) = segment_intersection_params(si.a, si.b, sj.a, sj.b) {
+                    splits[i].push(ti);
+                }
+                for ep in [sj.a, sj.b] {
+                    let (d, q) = dist_and_closest_on_seg(ep, si.a, si.b);
+                    if d <= SNAP_EPS * 3.0 {
+                        let dx = q[0] - si.a[0];
+                        let dy = q[1] - si.a[1];
+                        let t = ((dx * (si.b[0] - si.a[0]) + dy * (si.b[1] - si.a[1])) / len_i_sq)
+                            .clamp(0.0, 1.0);
+                        splits[i].push(t);
+                    }
+                }
+            }
+        }
+
+        let mut surviving: Vec<WallSeg> = Vec::new();
+        let mut dissolved_any = false;
+        let probe_eps = 0.015f32;
+
+        for i in 4..n {
+            let seg = raw_segs[i];
+            let ts = &mut splits[i];
+            ts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut prev_t = ts[0];
+            for &t in ts.iter().skip(1) {
+                if t - prev_t <= 1e-4 {
+                    continue;
+                }
+                let p0 = [
+                    seg.a[0] + prev_t * (seg.b[0] - seg.a[0]),
+                    seg.a[1] + prev_t * (seg.b[1] - seg.a[1]),
+                ];
+                let p1 = [
+                    seg.a[0] + t * (seg.b[0] - seg.a[0]),
+                    seg.a[1] + t * (seg.b[1] - seg.a[1]),
+                ];
+                prev_t = t;
+
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                let len = dx.hypot(dy);
+                if len <= 1e-3 {
+                    dissolved_any = true;
+                    continue;
+                }
+                let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+                let nx = -dy / len;
+                let ny = dx / len;
+                let p_plus = [mid[0] + probe_eps * nx, mid[1] + probe_eps * ny];
+                let p_minus = [mid[0] - probe_eps * nx, mid[1] - probe_eps * ny];
+
+                let touches_active = active_polys
+                    .iter()
+                    .any(|poly| point_in_polygon(p_plus, poly) || point_in_polygon(p_minus, poly));
+
+                if touches_active {
+                    let cseg = canonical_wall_seg(p0, p1);
+                    let dup = surviving.iter().any(|s| {
+                        (s.a[0] - cseg.a[0]).hypot(s.a[1] - cseg.a[1]) <= SNAP_EPS * 3.0
+                            && (s.b[0] - cseg.b[0]).hypot(s.b[1] - cseg.b[1]) <= SNAP_EPS * 3.0
+                    });
+                    if !dup {
+                        surviving.push(cseg);
+                    }
+                } else {
+                    dissolved_any = true;
+                }
+            }
+        }
+
+        if dissolved_any {
+            merge_collinear_wall_chains(&mut surviving);
+            self.player_walls = surviving;
+        }
+        dissolved_any
+    }
+}
+
+fn merge_collinear_wall_chains(segs: &mut Vec<WallSeg>) {
+    loop {
+        let mut merged_pair: Option<(usize, usize, WallSeg)> = None;
+        'outer: for i in 0..segs.len() {
+            for j in (i + 1)..segs.len() {
+                let si = segs[i];
+                let sj = segs[j];
+                for (shared, other_i, other_j) in [
+                    (
+                        (si.a[0] - sj.a[0]).hypot(si.a[1] - sj.a[1]) <= SNAP_EPS * 3.5,
+                        si.b,
+                        sj.b,
+                    ),
+                    (
+                        (si.a[0] - sj.b[0]).hypot(si.a[1] - sj.b[1]) <= SNAP_EPS * 3.5,
+                        si.b,
+                        sj.a,
+                    ),
+                    (
+                        (si.b[0] - sj.a[0]).hypot(si.b[1] - sj.a[1]) <= SNAP_EPS * 3.5,
+                        si.a,
+                        sj.b,
+                    ),
+                    (
+                        (si.b[0] - sj.b[0]).hypot(si.b[1] - sj.b[1]) <= SNAP_EPS * 3.5,
+                        si.a,
+                        sj.a,
+                    ),
+                ] {
+                    if !shared {
+                        continue;
+                    }
+                    let pivot = if (other_i[0] - si.a[0]).hypot(other_i[1] - si.a[1]) > 1e-4 {
+                        si.a
+                    } else {
+                        si.b
+                    };
+                    let v1 = [other_i[0] - pivot[0], other_i[1] - pivot[1]];
+                    let v2 = [other_j[0] - pivot[0], other_j[1] - pivot[1]];
+                    let l1 = v1[0].hypot(v1[1]);
+                    let l2 = v2[0].hypot(v2[1]);
+                    if l1 > 1e-4 && l2 > 1e-4 {
+                        let dot = (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2);
+                        if dot < -0.9995 {
+                            merged_pair = Some((i, j, canonical_wall_seg(other_i, other_j)));
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((i, j, combined)) = merged_pair {
+            segs[i] = combined;
+            segs.remove(j);
+        } else {
+            break;
+        }
     }
 }
 
@@ -904,28 +1215,6 @@ pub fn polygon_signed_area(poly: &[Pt]) -> f32 {
     0.5 * sum
 }
 
-fn polygon_centroid(poly: &[Pt]) -> Pt {
-    let n = poly.len();
-    let mut a2 = 0.0f32;
-    let mut cx = 0.0f32;
-    let mut cy = 0.0f32;
-    for i in 0..n {
-        let p = poly[i];
-        let q = poly[(i + 1) % n];
-        let cross = p[0] * q[1] - q[0] * p[1];
-        a2 += cross;
-        cx += (p[0] + q[0]) * cross;
-        cy += (p[1] + q[1]) * cross;
-    }
-    if a2.abs() > 1e-5 {
-        [cx / (3.0 * a2), cy / (3.0 * a2)]
-    } else {
-        let sx: f32 = poly.iter().map(|p| p[0]).sum();
-        let sy: f32 = poly.iter().map(|p| p[1]).sum();
-        [sx / n as f32, sy / n as f32]
-    }
-}
-
 pub fn point_in_polygon(p: Pt, poly: &[Pt]) -> bool {
     let mut inside = false;
     let n = poly.len();
@@ -1155,6 +1444,63 @@ mod tests {
             (dc_pos - VECTOR_WALL_HALF_THICK).abs() < 1e-3
                 && (dc_neg - VECTOR_WALL_HALF_THICK).abs() < 1e-3,
             "Both angled junction corners must touch Wall 0 outer face without overlap: ({dc_pos}, {dc_neg})"
+        );
+    }
+
+    #[test]
+    fn auto_flush_parallel_snap_and_buried_planar_wall_dissolution_merge_pockets() {
+        let mut arena = PlanarArena::new(28.0, 20.0);
+        // Atom 1 in bottom-left, Atom 2 in top-right (reproducing the user's 45-degree screenshot!)
+        let atoms = [[3.0f32, 17.0], [23.0, 2.5]];
+        let angle_135 = std::f32::consts::FRAC_PI_4; // `╲` (dx = +1/√2, dy = +1/√2)
+        let normal_step = [
+            std::f32::consts::FRAC_1_SQRT_2,
+            -std::f32::consts::FRAC_1_SQRT_2,
+        ];
+
+        // 1. Fire first `135° ╲` divider through (8.0, 10.0)
+        assert!(arena.fire_sloped_wall([8.0, 10.0], angle_135));
+        for ray in arena.active_rays.drain(..).collect::<Vec<_>>() {
+            arena.insert_or_merge_wall(ray.origin, ray.target_hit);
+        }
+        arena.recompute_captured_regions(&atoms);
+        assert_eq!(arena.player_walls.len(), 1);
+
+        // 2. Click 4 times in a row just `0.62` cells (< 1.0 cell!) outside the latest parallel wall.
+        // Option A auto-flush snap must nudge each launch out to `1.003` cells (zero overlap),
+        // capture the strip between walls, and dissolve all buried interior walls so ONLY 2 boundary
+        // walls remain with one continuous merged captured polygon between them!
+        let mut ref_pt = [8.0f32, 10.0f32];
+        for _ in 0..4 {
+            let near_click = [
+                ref_pt[0] + 0.62 * normal_step[0],
+                ref_pt[1] + 0.62 * normal_step[1],
+            ];
+            let snapped = arena
+                .resolve_launch_origin(near_click, angle_135)
+                .expect("Click just outside parallel wall should auto-flush snap");
+            assert!(arena.fire_sloped_wall(near_click, angle_135));
+            for ray in arena.active_rays.drain(..).collect::<Vec<_>>() {
+                arena.insert_or_merge_wall(ray.origin, ray.target_hit);
+            }
+            arena.recompute_captured_regions(&atoms);
+            ref_pt = snapped;
+        }
+
+        assert_eq!(
+            arena.player_walls.len(),
+            2,
+            "All 3 buried interior parallel walls must dissolve, leaving only the 2 outer boundary walls"
+        );
+        assert_eq!(
+            arena.captured_polys.len(),
+            1,
+            "Adjacent captured strips must fuse into 1 continuous captured polygon"
+        );
+        assert!(
+            arena.cleared_ratio > 0.12,
+            "Merged diagonal captured canyon must advance cleared_ratio (got {})",
+            arena.cleared_ratio
         );
     }
 }

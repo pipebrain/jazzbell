@@ -1255,15 +1255,20 @@ impl JazzBellEngine {
         {
             if use_planar {
                 let angle = self.chamber.active_vector_angle_rad();
-                if let Some(tb) = self
-                    .chamber
-                    .planar
-                    .preview_trimmed_beam([gx, gy], angle, 0.12)
+                if let Some((snapped_origin, tb)) =
+                    self.chamber
+                        .planar
+                        .preview_trimmed_beam([gx, gy], angle, 0.12)
                 {
-                    // Exact 0.24-cell wide zero-overlap cyan guide + 0.70x0.70 amber reticle
+                    // Exact 0.24-cell wide zero-overlap cyan guide + 0.70x0.70 amber reticle on snapped origin
                     push_trimmed(&mut fg, tb, 11.0, [0.0, 0.94, 1.0, 0.24]);
                     fg.push(GpuInstance {
-                        rect: to_ndc(gx - 0.35, gy - 0.35, 0.70, 0.70),
+                        rect: to_ndc(
+                            snapped_origin[0] - 0.35,
+                            snapped_origin[1] - 0.35,
+                            0.70,
+                            0.70,
+                        ),
                         color: [1.0, 0.76, 0.05, 0.85],
                         extra: [5.0, 0.0, 0.0, 0.0],
                     });

@@ -1110,6 +1110,44 @@ impl Chamber {
             }
         }
 
+        // Authentic 1992 JezzBall rule: dissolve any interior `Cell::Wall` tile that no longer
+        // borders any `Cell::Active` cell in its 8-neighbor Moore neighborhood so adjacent
+        // captured pockets fuse into one continuous void while active rooms keep 90-deg corners.
+        let mut to_dissolve = Vec::new();
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                let idx = r * self.cols + c;
+                if self.cells[idx] != Cell::Wall {
+                    continue;
+                }
+                let mut touches_active = false;
+                'neighbors: for dr in -1isize..=1 {
+                    for dc in -1isize..=1 {
+                        if dr == 0 && dc == 0 {
+                            continue;
+                        }
+                        let nc = c as isize + dc;
+                        let nr = r as isize + dr;
+                        if nc >= 0
+                            && nr >= 0
+                            && (nc as usize) < self.cols
+                            && (nr as usize) < self.rows
+                            && self.cells[nr as usize * self.cols + nc as usize] == Cell::Active
+                        {
+                            touches_active = true;
+                            break 'neighbors;
+                        }
+                    }
+                }
+                if !touches_active {
+                    to_dissolve.push(idx);
+                }
+            }
+        }
+        for idx in to_dissolve {
+            self.cells[idx] = Cell::Captured;
+        }
+
         newly_captured
     }
 
@@ -1367,5 +1405,45 @@ mod tests {
             assert!(a.x >= 0.0 && a.x <= chaos.cols as f32);
             assert!(a.y >= 0.0 && a.y <= chaos.rows as f32);
         }
+    }
+
+    #[test]
+    fn buried_interior_grid_walls_dissolve_into_continuous_captured_void() {
+        let mut chamber = Chamber::new(1, PhysicsMode::default());
+        chamber.atoms = vec![Atom {
+            x: 22.5,
+            y: 14.5,
+            vx: 0.0,
+            vy: 0.0,
+            radius: 0.45,
+            mass_scale: 1.0,
+            phase: 0.0,
+        }];
+        chamber.orientation = Orientation::Vertical;
+
+        // 1. First vertical wall at col 4 captures cols 0..3
+        chamber.fire_wall(4, 10);
+        for _ in 0..30 {
+            chamber.step(0.03);
+        }
+        assert_eq!(chamber.cell(4, 10), Cell::Wall);
+        assert_eq!(chamber.cell(2, 10), Cell::Captured);
+
+        // 2. Second vertical wall at col 8 captures cols 5..7; col 4 is now buried between
+        // two captured pockets and must dissolve into `Cell::Captured`, leaving only col 8 as `Cell::Wall`!
+        chamber.fire_wall(8, 10);
+        for _ in 0..30 {
+            chamber.step(0.03);
+        }
+        assert_eq!(
+            chamber.cell(4, 10),
+            Cell::Captured,
+            "Interior wall between two captured pockets must dissolve into continuous void"
+        );
+        assert_eq!(
+            chamber.cell(8, 10),
+            Cell::Wall,
+            "Outer boundary wall bordering active space must remain intact"
+        );
     }
 }

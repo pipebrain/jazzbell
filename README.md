@@ -2,7 +2,7 @@
   <img src="assets/brand/logo.svg" alt="JazzBell logo" width="168" height="168">
 </p>
 
-<h1 align="center">JazzBell <code>v0.0.7</code></h1>
+<h1 align="center">JazzBell <code>v0.0.8</code></h1>
 
 <p align="center">
   <strong>Clean-room Rust + WebGPU + WebAssembly engine for playing classic 1992 <em>JezzBall</em> on any device—featuring freeware Classic pixel art, Modern WebGPU shaders &amp; physics, and Bring-Your-Own Original <code>JEZZBALL.EXE</code> mode.</strong>

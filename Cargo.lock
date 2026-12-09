@@ -433,25 +433,25 @@ dependencies = [
 
 [[package]]
 name = "jazzbell-extract"
-version = "0.0.7"
+version = "0.0.8"
 
 [[package]]
 name = "jazzbell-icons"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "resvg",
 ]
 
 [[package]]
 name = "jazzbell-sim"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "rapier2d",
 ]
 
 [[package]]
 name = "jazzbell-wasm"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bytemuck",
  "console_error_panic_hook",

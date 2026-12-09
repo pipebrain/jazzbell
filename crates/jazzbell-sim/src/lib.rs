@@ -1329,7 +1329,7 @@ mod tests {
 
         // 2. Arbitrary 27-degree FreeAngle cut + true mirror reflection off a 45-deg sloped wall:
         // An atom moving due West (-10, 0) hitting a `╱` wall (normal (+1/√2, +1/√2)) reflects due South (0, +10)!
-        let mut pos = [5.35f32, 5.35f32];
+        let mut pos = [5.60f32, 5.60f32];
         let mut vel = [-10.0f32, 0.0f32];
         let bounced = reflect_circle_against_segments(
             &mut pos,

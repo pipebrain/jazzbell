@@ -10,8 +10,6 @@ use bytemuck::{Pod, Zeroable};
 use jazzbell_extract::{BinaryFormat, DecodedBitmap, ExtractedWave, extract_from_bytes};
 #[cfg(target_arch = "wasm32")]
 use jazzbell_sim::Cell;
-#[cfg(target_arch = "wasm32")]
-use jazzbell_sim::planar::VECTOR_WALL_HALF_THICK;
 use jazzbell_sim::{Chamber, Orientation, PhysicsMode, SimEvent, SplitterMode};
 use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
@@ -1209,8 +1207,8 @@ impl JazzBellEngine {
                 });
             }
 
-            // Smooth SDF capsule bulkheads for all anchored sloped player walls
-            let wall_hw_iso = VECTOR_WALL_HALF_THICK * ch * 1.35;
+            // Smooth 1.0-cell wide SDF bulkheads matching 2-Way / Quad / Chaos wall thickness & style
+            let wall_hw_iso = 0.50 * ch;
             let wall_style = if self.edition == VisualEdition::Modern {
                 0.0
             } else {
@@ -1248,24 +1246,16 @@ impl JazzBellEngine {
                 if let Some((hit_a, hit_b)) = self.chamber.planar.preview_chord([gx, gy], angle) {
                     let na = pt_ndc(hit_a);
                     let nb = pt_ndc(hit_b);
-                    let no = pt_ndc([gx, gy]);
-                    let guide_hw = 0.14 * ch;
-                    // Primary half preview laser (cyan)
+                    // Exact 0.24-cell wide uniform cyan guide + 0.70x0.70 amber reticle matching 2-Way / Quad / Chaos!
+                    let guide_hw = 0.12 * ch;
                     fg.push(GpuInstance {
-                        rect: [no[0], no[1], na[0], na[1]],
-                        color: [0.05, 0.95, 1.0, 0.42],
+                        rect: [nb[0], nb[1], na[0], na[1]],
+                        color: [0.0, 0.94, 1.0, 0.24],
                         extra: [8.0, 1.0, guide_hw, screen_aspect],
                     });
-                    // Opposite half preview laser (amber)
-                    fg.push(GpuInstance {
-                        rect: [no[0], no[1], nb[0], nb[1]],
-                        color: [1.0, 0.74, 0.12, 0.42],
-                        extra: [8.0, 1.0, guide_hw, screen_aspect],
-                    });
-                    // Exact sub-pixel launch reticle
                     fg.push(GpuInstance {
                         rect: to_ndc(gx - 0.35, gy - 0.35, 0.70, 0.70),
-                        color: [1.0, 0.80, 0.10, 0.92],
+                        color: [1.0, 0.76, 0.05, 0.85],
                         extra: [5.0, 0.0, 0.0, 0.0],
                     });
                 }
@@ -1323,26 +1313,26 @@ impl JazzBellEngine {
             }
         }
 
-        // 4. Active growing wall-splitter rays (smooth continuous vector lasers OR orthogonal grid tiles)
+        // 4. Active growing wall-splitter rays (matching 0.84-cell plasma core + 1.36-cell halo across all modes!)
         if use_planar {
-            let halo_hw = 0.52 * ch;
-            let core_hw = 0.24 * ch;
+            let halo_hw = 0.68 * ch;
+            let core_hw = 0.42 * ch;
             for vray in &self.chamber.planar.active_rays {
                 let no = pt_ndc(vray.origin);
                 let nt = pt_ndc(vray.tip());
                 let col = match (self.edition, vray.side) {
-                    (VisualEdition::Modern, 0) => [0.05, 0.95, 1.0, 0.98],
-                    (VisualEdition::Modern, _) => [1.0, 0.72, 0.12, 0.98],
-                    (_, 0) => [0.92, 0.10, 0.18, 0.98],
-                    (_, _) => [0.15, 0.42, 0.96, 0.98],
+                    (VisualEdition::Modern, 0) => [0.10, 0.94, 1.0, 0.96],
+                    (VisualEdition::Modern, _) => [1.0, 0.72, 0.12, 0.96],
+                    (_, 0) => [0.88, 0.04, 0.14, 0.98],
+                    (_, _) => [0.08, 0.28, 0.88, 0.98],
                 };
-                // Outer soft plasma bloom
+                // Outer 1.36-cell soft plasma halo (style 3.0)
                 fg.push(GpuInstance {
                     rect: [no[0], no[1], nt[0], nt[1]],
-                    color: [col[0], col[1], col[2], 0.30],
-                    extra: [8.0, 1.0, halo_hw, screen_aspect],
+                    color: [col[0], col[1], col[2], 0.24],
+                    extra: [8.0, 3.0, halo_hw, screen_aspect],
                 });
-                // Razor-sharp SDF laser core
+                // Solid 0.84-cell plasma beam core (style 1.0)
                 fg.push(GpuInstance {
                     rect: [no[0], no[1], nt[0], nt[1]],
                     color: col,

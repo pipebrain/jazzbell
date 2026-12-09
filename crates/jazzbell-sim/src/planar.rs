@@ -5,7 +5,8 @@
 //! Shoelace exact area calculation, ear-clipping triangulation, and true
 //! surface-normal ball reflections at any angle (0..360 degrees).
 
-pub const VECTOR_WALL_HALF_THICK: f32 = 0.16;
+/// Half-thickness (`0.48` cells => `~1.0` full cell width) matching orthogonal 2-Way/Quad/Chaos walls.
+pub const VECTOR_WALL_HALF_THICK: f32 = 0.48;
 const SNAP_EPS: f32 = 1e-3;
 
 pub type Pt = [f32; 2];
@@ -95,11 +96,12 @@ impl PlanarArena {
     }
 
     pub fn is_point_in_active_space(&self, p: Pt) -> bool {
-        let margin = VECTOR_WALL_HALF_THICK + 0.08;
-        if p[0] <= margin
-            || p[1] <= margin
-            || p[0] >= self.width - margin
-            || p[1] >= self.height - margin
+        let border_margin = 0.35;
+        let wall_margin = VECTOR_WALL_HALF_THICK + 0.04;
+        if p[0] <= border_margin
+            || p[1] <= border_margin
+            || p[0] >= self.width - border_margin
+            || p[1] >= self.height - border_margin
         {
             return false;
         }
@@ -110,7 +112,7 @@ impl PlanarArena {
         }
         for seg in &self.player_walls {
             let (dist, _) = dist_and_closest_on_seg(p, seg.a, seg.b);
-            if dist <= margin {
+            if dist <= wall_margin {
                 return false;
             }
         }

@@ -112,7 +112,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(mix(c0, c1, stripe), 1.0);
     }
 
-    // 8: Sub-pixel anti-aliased SDF capsule wall / growing sloped laser / ghost guide
+    // 8: Sub-pixel anti-aliased SDF capsule wall / growing sloped beam / halo / ghost guide
+    // Matches the exact 1.0-cell width and beveled metallic-cyan / plasma style of 2-Way, Quad & Chaos.
     if (kind == 8) {
         let style = in.extra.y;
         let hw = max(1e-5, in.extra.z);
@@ -123,28 +124,45 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         if (norm_d > 1.0) {
             discard;
         }
-        let edge_aa = 1.0 - smoothstep(0.80, 1.0, norm_d);
+        let edge_aa = 1.0 - smoothstep(0.93, 1.0, norm_d);
 
-        // Anchored solid sloped bulkhead (style 0 = Modern metallic neon, style 2 = Classic Win3.1 silver)
+        // style == 0.0: Modern anchored solid sloped wall (exact rotated match to kind == 2!)
         if (style < 0.5) {
-            let ridge = 1.0 - smoothstep(0.0, 0.42, norm_d);
-            let rim = smoothstep(0.48, 0.80, norm_d);
-            let base_col = mix(vec3<f32>(0.10, 0.34, 0.52), vec3<f32>(0.26, 0.86, 1.0), rim * 0.7);
-            let lit = mix(base_col, vec3<f32>(0.85, 0.98, 1.0), ridge * 0.5);
+            let u_panel = fract(max(0.0, in.uv.x) / (2.0 * hw));
+            let v_norm = clamp(in.uv.y / hw * 0.5 + 0.5, 0.0, 1.0);
+            let bevel_tl = (1.0 - u_panel) * 0.35 + (1.0 - v_norm) * 0.35;
+            let edge_across = 0.5 * (1.0 - norm_d);
+            let edge_panel = min(u_panel, 1.0 - u_panel);
+            let edge = min(edge_across, edge_panel);
+            let rim = 1.0 - smoothstep(0.0, 0.12, edge);
+            let core = vec3<f32>(0.09, 0.28, 0.44) + vec3<f32>(0.08, 0.24, 0.34) * bevel_tl;
+            let lit = mix(core, vec3<f32>(0.22, 0.78, 0.96), rim * 0.55);
             return vec4<f32>(lit, edge_aa);
         }
-        if (style > 1.5) {
-            // Classic/Original silver beveled sloped bulkhead
-            let bevel = clamp(0.5 - (in.uv.y / hw) * 0.45, 0.0, 1.0);
-            let silver = mix(vec3<f32>(0.48, 0.48, 0.52), vec3<f32>(0.96, 0.96, 0.98), bevel);
-            return vec4<f32>(silver, edge_aa);
+
+        // style == 2.0: Classic/Original Win3.1 beveled #C0C0C0 silver bulkhead (1.0-cell width)
+        if (style > 1.5 && style < 2.5) {
+            let u_panel = fract(max(0.0, in.uv.x) / (2.0 * hw));
+            let v_norm = clamp(in.uv.y / hw * 0.5 + 0.5, 0.0, 1.0);
+            var col = vec3<f32>(0.753, 0.753, 0.753);
+            if (v_norm < 0.14 || u_panel < 0.10) {
+                col = vec3<f32>(0.98, 0.98, 0.98);
+            } else if (v_norm > 0.84 || u_panel > 0.90) {
+                col = vec3<f32>(0.50, 0.50, 0.52);
+            }
+            return vec4<f32>(col, edge_aa);
         }
 
-        // Active growing sloped plasma laser or ghost aim sight (style == 1.0)
-        let hot_core = 1.0 - smoothstep(0.0, 0.35, norm_d);
-        let glow_falloff = pow(max(0.0, 1.0 - norm_d), 1.35);
-        let neon = mix(in.color.rgb, vec3<f32>(0.97, 1.0, 1.0), hot_core * 0.88);
-        return vec4<f32>(neon, in.color.a * glow_falloff * edge_aa);
+        // style == 3.0: Outer soft neon glow halo around growing beam (exact match to kind == 5 halo)
+        if (style >= 2.5) {
+            let falloff = pow(max(0.0, 1.0 - norm_d), 1.8);
+            return vec4<f32>(in.color.rgb, in.color.a * falloff);
+        }
+
+        // style == 1.0: Solid growing plasma core & uniform preview guide (exact match to kind == 3!)
+        let hot_core = 1.0 - smoothstep(0.0, 0.36, norm_d);
+        let neon = mix(in.color.rgb, vec3<f32>(0.95, 1.0, 1.0), hot_core * 0.85);
+        return vec4<f32>(neon, in.color.a * edge_aa);
     }
 
     // 0: Modern active chamber grid cell

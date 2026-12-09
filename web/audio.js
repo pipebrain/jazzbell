@@ -13,6 +13,7 @@ export class JazzBellAudio {
 
     this.mode = "modern"; // "classic" | "modern" | "original"
     this.muted = false;
+    this.paused = false;
     this.sfxVolume = 0.75;
     this.musicVolume = 0.45;
     this.musicEnabled = true;
@@ -58,11 +59,17 @@ export class JazzBellAudio {
     const now = this.ctx.currentTime;
     this.masterGain.gain.setTargetAtTime(this.muted ? 0 : 1, now, 0.015);
     this.sfxGain.gain.setTargetAtTime(this.sfxVolume, now, 0.015);
+    const musicDuck = this.paused ? 0.28 : 1.0;
     this.musicGain.gain.setTargetAtTime(
-      this.musicEnabled ? this.musicVolume : 0,
+      this.musicEnabled ? this.musicVolume * musicDuck : 0,
       now,
       0.03
     );
+  }
+
+  setPaused(paused) {
+    this.paused = Boolean(paused);
+    this.syncGains();
   }
 
   setMode(mode) {
@@ -201,6 +208,16 @@ export class JazzBellAudio {
         const f = seq[step];
         const env = Math.exp(-lt * 6.5);
         return (Math.sin(2 * Math.PI * f * lt) >= 0 ? 0.5 : -0.5) * env;
+      })
+    );
+
+    // 8. Classic timeout dual-tone klaxon alarm
+    this.classicBuffers.set(
+      "timeout",
+      makeBuf(0.46, (t) => {
+        const pulse = Math.floor(t / 0.115) % 2 === 0 ? 440 : 311.13;
+        const env = Math.exp(-(t % 0.115) * 8);
+        return (Math.sin(2 * Math.PI * pulse * t) >= 0 ? 0.55 : -0.55) * env;
       })
     );
   }
@@ -433,6 +450,23 @@ export class JazzBellAudio {
         gain.connect(this.sfxGain);
         osc.start(st);
         osc.stop(st + 0.4);
+      });
+      return;
+    }
+
+    if (cue === "timeout") {
+      [587.33, 415.3, 587.33, 349.23].forEach((freq, i) => {
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = "sawtooth";
+        const st = t + i * 0.1;
+        osc.frequency.setValueAtTime(freq, st);
+        gain.gain.setValueAtTime(0.28, st);
+        gain.gain.exponentialRampToValueAtTime(0.001, st + 0.095);
+        osc.connect(gain);
+        gain.connect(this.sfxGain);
+        osc.start(st);
+        osc.stop(st + 0.1);
       });
       return;
     }

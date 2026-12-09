@@ -345,22 +345,22 @@ dependencies = [
 
 [[package]]
 name = "jazzbell-extract"
-version = "0.0.2"
+version = "0.0.3"
 
 [[package]]
 name = "jazzbell-icons"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "resvg",
 ]
 
 [[package]]
 name = "jazzbell-sim"
-version = "0.0.2"
+version = "0.0.3"
 
 [[package]]
 name = "jazzbell-wasm"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "bytemuck",
  "console_error_panic_hook",

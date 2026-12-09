@@ -4,6 +4,35 @@ import { JazzBellAudio } from "./audio.js";
 const DB_NAME = "jazzbell-assets-v1";
 const STORE_NAME = "binaries";
 const PRIMARY_KEY = "primary-exe";
+const HIGHSCORES_KEY = "jazzbell-highscores-v1";
+
+const DEFAULT_HIGHSCORES = [
+  { name: "D. Pavlovsky", score: 18500, level: 7, mode: "Classic" },
+  { name: "Jez San", score: 14200, level: 5, mode: "Modern" },
+  { name: "WEP4 Ace", score: 9800, level: 4, mode: "Original" },
+  { name: "Rustacean", score: 6400, level: 3, mode: "Modern" },
+  { name: "ChamberOp", score: 3200, level: 2, mode: "Classic" },
+];
+
+function loadHighScores() {
+  try {
+    const raw = localStorage.getItem(HIGHSCORES_KEY);
+    if (!raw) return [...DEFAULT_HIGHSCORES];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+  } catch (err) {
+    console.warn("High score read fallback:", err);
+  }
+  return [...DEFAULT_HIGHSCORES];
+}
+
+function saveHighScores(list) {
+  try {
+    localStorage.setItem(HIGHSCORES_KEY, JSON.stringify(list));
+  } catch (err) {
+    console.warn("High score save skipped:", err);
+  }
+}
 
 function openAssetDb() {
   return new Promise((resolve, reject) => {
@@ -55,12 +84,21 @@ async function boot() {
   const canvas = document.getElementById("chamber-canvas");
   const orientLabel = document.getElementById("orient-label");
   const btnOrient = document.getElementById("btn-orient");
+  const btnPause = document.getElementById("btn-pause");
+  const pauseLabel = document.getElementById("pause-label");
+  const btnScores = document.getElementById("btn-scores");
   const btnMute = document.getElementById("btn-mute");
   const muteLabel = document.getElementById("mute-label");
   const btnSettings = document.getElementById("btn-open-settings");
   const btnImportPrompt = document.getElementById("btn-import-prompt");
   const originalNotice = document.getElementById("original-notice");
   const dialog = document.getElementById("settings-dialog");
+  const scoresDialog = document.getElementById("scores-dialog");
+  const scoresTbody = document.getElementById("scores-tbody");
+  const btnResetScores = document.getElementById("btn-reset-scores");
+  const highscoreForm = document.getElementById("highscore-form");
+  const callsignInput = document.getElementById("player-callsign");
+
   const exeInput = document.getElementById("exe-input");
   const dropZone = document.getElementById("drop-zone");
   const assetStatus = document.getElementById("asset-status");
@@ -70,6 +108,7 @@ async function boot() {
   const bannerTitle = document.getElementById("banner-title");
   const bannerSub = document.getElementById("banner-subtitle");
   const btnBanner = document.getElementById("btn-banner-action");
+  const btnBannerScores = document.getElementById("btn-banner-scores");
   const btnRestart = document.getElementById("btn-restart");
 
   const chkMusic = document.getElementById("chk-music");
@@ -82,7 +121,44 @@ async function boot() {
   const statLives = document.getElementById("stat-lives");
   const statCleared = document.getElementById("stat-cleared");
   const statTime = document.getElementById("stat-time");
+  const timeStatBox = document.getElementById("time-stat");
   const statScore = document.getElementById("stat-score");
+
+  let highScores = loadHighScores();
+  let highlightedScoreIdx = -1;
+  let scoreRecordedForRun = false;
+
+  const renderHighScores = () => {
+    scoresTbody.innerHTML = "";
+    highScores.forEach((entry, idx) => {
+      const tr = document.createElement("tr");
+      if (idx === highlightedScoreIdx) {
+        tr.dataset.highlight = "true";
+      }
+      const th = document.createElement("th");
+      th.scope = "row";
+      th.textContent = `#${idx + 1} ${entry.name}`;
+
+      const tdScore = document.createElement("td");
+      tdScore.textContent = Number(entry.score).toLocaleString();
+
+      const tdLevel = document.createElement("td");
+      tdLevel.textContent = `Lv ${entry.level}`;
+
+      const tdMode = document.createElement("td");
+      tdMode.textContent = entry.mode;
+
+      tr.append(th, tdScore, tdLevel, tdMode);
+      scoresTbody.append(tr);
+    });
+  };
+  renderHighScores();
+
+  const qualifiesForHighScore = (score) => {
+    if (score <= 0) return false;
+    if (highScores.length < 10) return true;
+    return score > highScores[highScores.length - 1].score;
+  };
 
   try {
     await init();
@@ -115,6 +191,26 @@ async function boot() {
   };
   syncOrientLabel();
 
+  const syncPauseState = () => {
+    const paused = engine.is_paused();
+    audio.setPaused(paused);
+    btnPause.setAttribute("aria-pressed", String(paused));
+    pauseLabel.textContent = paused ? "Resume" : "Pause";
+
+    if (paused) {
+      bannerTitle.textContent = "Chamber Paused";
+      bannerSub.textContent = "Press P or click Resume to continue containment.";
+      btnBanner.textContent = "Resume";
+      highscoreForm.hidden = true;
+      banner.hidden = false;
+    } else if (!engine.is_level_cleared() && !engine.is_game_over()) {
+      banner.hidden = true;
+    }
+  };
+
+  const formatEditionLabel = (mode) =>
+    mode.charAt(0).toUpperCase() + mode.slice(1);
+
   const updateModeStatusBanner = (mode) => {
     document.body.dataset.edition = mode;
     const needsOriginalPrompt = mode === "original" && !engine.has_original_assets();
@@ -135,7 +231,6 @@ async function boot() {
   };
 
   const syncExtractedAssetsToBrowser = async () => {
-    // 1. Decode extracted RIFF WAVE buffers into WebAudio for Original mode
     const waveCount = engine.extracted_wave_count();
     const entries = [];
     for (let i = 0; i < waveCount; i++) {
@@ -148,7 +243,6 @@ async function boot() {
       await audio.loadOriginalWaves(entries);
     }
 
-    // 2. Render live Asset Inspector thumbnails & WAV audition buttons in dialog
     assetGallery.innerHTML = "";
     const bmpCount = engine.extracted_bitmap_count();
     for (let i = 0; i < Math.min(bmpCount, 12); i++) {
@@ -187,7 +281,6 @@ async function boot() {
     assetGallery.hidden = bmpCount === 0 && waveCount === 0;
   };
 
-  // Restore cached JEZZBALL.EXE from IndexedDB if previously imported
   try {
     const cached = await loadBinaryFromDb();
     if (cached && cached.bytes) {
@@ -209,7 +302,6 @@ async function boot() {
     chkAtomCollide.checked = mode === "modern";
   };
 
-  // Wire top-bar 3-way game edition switcher (Classic | Modern | Original)
   document.querySelectorAll('input[name="game-edition"]').forEach((radio) => {
     radio.addEventListener("change", () => {
       if (!radio.checked) return;
@@ -219,12 +311,57 @@ async function boot() {
       audio.setMode(mode);
       syncPhysicsControlsForMode(mode);
       updateModeStatusBanner(mode);
-      banner.hidden = true;
+      scoreRecordedForRun = false;
+      syncPauseState();
     });
   });
 
   btnImportPrompt.addEventListener("click", () => {
     dialog.showModal();
+  });
+
+  btnPause.addEventListener("click", () => {
+    unlockAudio();
+    engine.toggle_pause();
+    syncPauseState();
+  });
+
+  btnScores.addEventListener("click", () => {
+    renderHighScores();
+    scoresDialog.showModal();
+  });
+
+  btnBannerScores.addEventListener("click", () => {
+    renderHighScores();
+    scoresDialog.showModal();
+  });
+
+  btnResetScores.addEventListener("click", () => {
+    highScores = [...DEFAULT_HIGHSCORES];
+    highlightedScoreIdx = -1;
+    saveHighScores(highScores);
+    renderHighScores();
+  });
+
+  highscoreForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (scoreRecordedForRun) return;
+    const cleanName = (callsignInput.value || "").trim() || "Containment Ace";
+    const entry = {
+      name: cleanName.slice(0, 18),
+      score: engine.score(),
+      level: engine.level(),
+      mode: formatEditionLabel(engine.game_mode()),
+    };
+    highScores.push(entry);
+    highScores.sort((a, b) => b.score - a.score);
+    highScores = highScores.slice(0, 10);
+    highlightedScoreIdx = highScores.indexOf(entry);
+    saveHighScores(highScores);
+    scoreRecordedForRun = true;
+    highscoreForm.hidden = true;
+    renderHighScores();
+    scoresDialog.showModal();
   });
 
   const syncCanvasResolution = () => {
@@ -275,6 +412,7 @@ async function boot() {
 
   canvas.addEventListener("pointerdown", (e) => {
     unlockAudio();
+    if (engine.is_paused()) return;
     if (e.pointerType === "mouse") {
       if (e.button === 2) return;
       if (e.button === 0) {
@@ -292,7 +430,7 @@ async function boot() {
   canvas.addEventListener("pointerup", (e) => {
     if (e.pointerType !== "mouse" && touchStart) {
       const { nx, ny } = normCoords(e.clientX, e.clientY);
-      if (nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1) {
+      if (!engine.is_paused() && nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1) {
         engine.fire_at_norm(nx, ny);
       }
       engine.set_aim_norm(-1, -1, false);
@@ -330,10 +468,21 @@ async function boot() {
   bindRange(rngMusic, (v) => audio.setMusicVolume(v));
 
   window.addEventListener("keydown", (e) => {
-    if (e.code === "Space" && !dialog.open) {
+    const modalOpen = dialog.open || scoresDialog.open;
+    const typingInField =
+      document.activeElement &&
+      (document.activeElement.tagName === "INPUT" ||
+        document.activeElement.tagName === "TEXTAREA");
+    if (modalOpen || typingInField) return;
+
+    if (e.code === "Space") {
       e.preventDefault();
       engine.toggle_orientation();
       syncOrientLabel();
+    } else if (e.code === "KeyP" || e.code === "Escape") {
+      e.preventDefault();
+      engine.toggle_pause();
+      syncPauseState();
     }
   });
 
@@ -351,11 +500,8 @@ async function boot() {
       await syncExtractedAssetsToBrowser();
 
       dialogReport.textContent = `Imported & cached: ${summary}`;
-      // Automatically switch to Original mode when user imports JEZZBALL.EXE!
       const origRadio = document.querySelector('input[name="game-edition"][value="original"]');
-      if (origRadio) {
-        origRadio.checked = true;
-      }
+      if (origRadio) origRadio.checked = true;
       engine.set_game_mode("original");
       audio.setMode("original");
       syncPhysicsControlsForMode("original");
@@ -390,7 +536,8 @@ async function boot() {
     const selected = document.querySelector('input[name="physics-mode"]:checked');
     const mode = selected ? selected.value : "classic";
     engine.set_physics_override(mode, chkCornerFix.checked, chkAtomCollide.checked);
-    banner.hidden = true;
+    scoreRecordedForRun = false;
+    syncPauseState();
   };
 
   document.querySelectorAll('input[name="physics-mode"]').forEach((radio) => {
@@ -401,13 +548,22 @@ async function boot() {
 
   btnRestart.addEventListener("click", () => {
     engine.restart_game();
-    banner.hidden = true;
+    scoreRecordedForRun = false;
+    highscoreForm.hidden = true;
+    syncPauseState();
     dialog.close();
   });
 
   btnBanner.addEventListener("click", () => {
+    if (engine.is_paused()) {
+      engine.set_paused(false);
+      syncPauseState();
+      return;
+    }
     if (engine.is_game_over()) {
       engine.restart_game();
+      scoreRecordedForRun = false;
+      highscoreForm.hidden = true;
     } else {
       engine.next_level();
     }
@@ -424,22 +580,29 @@ async function boot() {
     engine.tick_and_render(dt);
     audio.processEventQueue(engine.drain_audio_events());
 
+    const remSec = engine.time_remaining_sec();
     statLevel.textContent = String(engine.level());
     statLives.textContent = String(engine.lives());
     statCleared.textContent = String(engine.cleared_percent());
-    statTime.textContent = String(engine.time_remaining_sec());
+    statTime.textContent = String(remSec);
+    timeStatBox.dataset.urgent = String(remSec <= 15 && !engine.is_level_cleared() && !engine.is_game_over());
     statScore.textContent = engine.score().toLocaleString();
 
-    if (engine.is_level_cleared() && banner.hidden) {
-      bannerTitle.textContent = `Level ${engine.level()} Cleared!`;
-      bannerSub.textContent = `${engine.cleared_percent()}% contained · ${engine.time_remaining_sec()}s remaining`;
-      btnBanner.textContent = `Start Level ${engine.level() + 1}`;
-      banner.hidden = false;
-    } else if (engine.is_game_over() && banner.hidden) {
-      bannerTitle.textContent = "Containment Breach";
-      bannerSub.textContent = `Final score: ${engine.score().toLocaleString()}`;
-      btnBanner.textContent = "Try Again";
-      banner.hidden = false;
+    if (!engine.is_paused()) {
+      if (engine.is_level_cleared() && banner.hidden) {
+        bannerTitle.textContent = `Level ${engine.level()} Cleared!`;
+        bannerSub.textContent = `${engine.cleared_percent()}% contained · ${remSec}s remaining`;
+        btnBanner.textContent = `Start Level ${engine.level() + 1}`;
+        highscoreForm.hidden = true;
+        banner.hidden = false;
+      } else if (engine.is_game_over() && banner.hidden) {
+        const finalScore = engine.score();
+        bannerTitle.textContent = "Containment Breach";
+        bannerSub.textContent = `Final score: ${finalScore.toLocaleString()} (Level ${engine.level()})`;
+        btnBanner.textContent = "Play Again";
+        highscoreForm.hidden = scoreRecordedForRun || !qualifiesForHighScore(finalScore);
+        banner.hidden = false;
+      }
     }
 
     requestAnimationFrame(frame);

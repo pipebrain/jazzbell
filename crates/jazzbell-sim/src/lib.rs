@@ -136,6 +136,10 @@ pub enum SimEvent {
         level: u32,
         score_bonus: u32,
     },
+    TimeExpired {
+        lives_left: u32,
+        spawned_hazard: bool,
+    },
     GameOver,
 }
 
@@ -151,6 +155,7 @@ pub struct Chamber {
     pub lives: u32,
     pub score: u32,
     pub time_remaining: f32,
+    pub paused: bool,
     pub level_cleared: bool,
     pub game_over: bool,
     rng_state: u64,
@@ -170,6 +175,7 @@ impl Chamber {
             lives: 2,
             score: 0,
             time_remaining: 120.0,
+            paused: false,
             level_cleared: false,
             game_over: false,
             rng_state: 0x9E37_79B9_7F4A_7C15 ^ (level as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
@@ -193,6 +199,7 @@ impl Chamber {
         self.cells.fill(Cell::Active);
         self.rays.clear();
         self.atoms.clear();
+        self.paused = false;
         self.level_cleared = false;
         self.game_over = false;
         // Classic progression: Level 1 has 2 atoms, +1 atom per level, lives match atom count
@@ -269,7 +276,7 @@ impl Chamber {
     /// Fires up to two opposite growing rays from `(col, row)` if no rays are currently active.
     pub fn fire_wall(&mut self, col: usize, row: usize) -> Vec<SimEvent> {
         let mut events = Vec::new();
-        if self.game_over || self.level_cleared || !self.rays.is_empty() {
+        if self.paused || self.game_over || self.level_cleared || !self.rays.is_empty() {
             return events;
         }
         if col >= self.cols || row >= self.rows || self.cell(col, row) != Cell::Active {
@@ -314,12 +321,19 @@ impl Chamber {
     /// Steps simulation forward by `dt` seconds with internal sub-stepping for CCD precision.
     pub fn step(&mut self, dt: f32) -> Vec<SimEvent> {
         let mut events = Vec::new();
-        if self.game_over || self.level_cleared {
+        if self.paused || self.game_over || self.level_cleared {
             return events;
         }
 
         let clamped_dt = dt.clamp(0.0, 0.05);
+        let prev_time = self.time_remaining;
         self.time_remaining = (self.time_remaining - clamped_dt).max(0.0);
+        if prev_time > 0.0 && self.time_remaining <= 0.0 {
+            self.handle_timeout(&mut events);
+            if self.game_over {
+                return events;
+            }
+        }
         let substeps = 4;
         let sub_dt = clamped_dt / substeps as f32;
 
@@ -604,6 +618,51 @@ impl Chamber {
 
         newly_captured
     }
+
+    fn handle_timeout(&mut self, events: &mut Vec<SimEvent>) {
+        if self.lives > 0 {
+            self.lives -= 1;
+        }
+        if self.lives == 0 {
+            self.rays.clear();
+            self.game_over = true;
+            events.push(SimEvent::TimeExpired {
+                lives_left: 0,
+                spawned_hazard: false,
+            });
+            events.push(SimEvent::GameOver);
+            return;
+        }
+
+        // Grant +45s emergency overtime; in ModernArcade also spawn a high-speed rogue hazard atom
+        self.time_remaining = 45.0;
+        let mut spawned_hazard = false;
+        if self.physics_mode == PhysicsMode::ModernArcade && self.atoms.len() < 64 {
+            for _ in 0..32 {
+                let c = (self.next_rand_f32() * self.cols as f32).floor() as usize;
+                let r = (self.next_rand_f32() * self.rows as f32).floor() as usize;
+                if c < self.cols && r < self.rows && self.cell(c, r) == Cell::Active {
+                    let ang = 0.4 + self.next_rand_f32() * 0.8;
+                    let spd = 13.5;
+                    self.atoms.push(Atom {
+                        x: c as f32 + 0.5,
+                        y: r as f32 + 0.5,
+                        vx: ang.cos() * spd,
+                        vy: ang.sin() * spd,
+                        radius: 0.44,
+                        phase: 0.0,
+                    });
+                    spawned_hazard = true;
+                    break;
+                }
+            }
+        }
+
+        events.push(SimEvent::TimeExpired {
+            lives_left: self.lives,
+            spawned_hazard,
+        });
+    }
 }
 
 fn circle_intersects_cell(cx: f32, cy: f32, r: f32, col: usize, row: usize) -> bool {
@@ -685,5 +744,37 @@ mod tests {
             Cell::Active,
             "Shattered Up ray cells should remain Active"
         );
+    }
+
+    #[test]
+    fn pause_freezes_simulation_and_timeout_penalizes_lives() {
+        let mut chamber = Chamber::new(1, PhysicsMode::ModernArcade);
+        let initial_atoms = chamber.atoms.len();
+        chamber.time_remaining = 0.02;
+        chamber.lives = 2;
+
+        // Paused step must not advance clock or atoms
+        chamber.paused = true;
+        assert!(chamber.step(0.05).is_empty());
+        assert!((chamber.time_remaining - 0.02).abs() < 1e-6);
+
+        // Unpaused step crosses 0s -> loses 1 life, enters 45s overtime, spawns hazard atom
+        chamber.paused = false;
+        let events = chamber.step(0.05);
+        assert_eq!(chamber.lives, 1);
+        assert!((chamber.time_remaining - 45.0).abs() < 0.1);
+        assert_eq!(chamber.atoms.len(), initial_atoms + 1);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SimEvent::TimeExpired { lives_left: 1, .. }))
+        );
+
+        // Final timeout with 1 life triggers GameOver
+        chamber.time_remaining = 0.01;
+        let end_events = chamber.step(0.05);
+        assert_eq!(chamber.lives, 0);
+        assert!(chamber.game_over);
+        assert!(end_events.iter().any(|e| matches!(e, SimEvent::GameOver)));
     }
 }

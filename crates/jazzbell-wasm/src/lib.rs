@@ -623,10 +623,29 @@ impl JazzBellEngine {
         self.chamber.game_over
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.chamber.paused
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if !self.chamber.game_over && !self.chamber.level_cleared {
+            self.chamber.paused = paused;
+        }
+    }
+
+    pub fn toggle_pause(&mut self) -> bool {
+        if !self.chamber.game_over && !self.chamber.level_cleared {
+            self.chamber.paused = !self.chamber.paused;
+        }
+        self.chamber.paused
+    }
+
     pub fn tick_and_render(&mut self, dt_sec: f32) {
-        let events = self.chamber.step(dt_sec);
-        self.process_events(&events);
-        self.step_sparks(dt_sec);
+        if !self.chamber.paused {
+            let events = self.chamber.step(dt_sec);
+            self.process_events(&events);
+            self.step_sparks(dt_sec);
+        }
 
         #[cfg(target_arch = "wasm32")]
         self.render_frame();
@@ -685,6 +704,12 @@ impl JazzBellEngine {
                 }
                 SimEvent::LevelCleared { level, .. } => {
                     self.push_audio("level_clear", 0.5, level as f32);
+                }
+                SimEvent::TimeExpired { .. } => {
+                    self.push_audio("timeout", 0.5, 1.0);
+                    let cx = self.chamber.cols as f32 * 0.5;
+                    let cy = self.chamber.rows as f32 * 0.5;
+                    self.spawn_ring(cx, cy, [1.0, 0.25, 0.15, 0.95]);
                 }
                 SimEvent::GameOver => {
                     self.push_audio("game_over", 0.5, 1.0);

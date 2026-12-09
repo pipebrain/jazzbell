@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#0B132B">
-  <meta name="description" content="JazzBell v0.0.2 — Rust + WebGPU + WebAssembly engine featuring freeware clean-room Classic 1992, Modern overhaul, and Bring-Your-Own Original JezzBall modes.">
-  <title>JazzBell v0.0.2</title>
+  <meta name="description" content="JazzBell v0.0.3 — Rust + WebGPU + WebAssembly engine featuring freeware clean-room Classic 1992, Modern overhaul, and Bring-Your-Own Original JezzBall modes.">
+  <title>JazzBell v0.0.3</title>
 
   <!-- Desktop & Vector Favicons -->
   <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
@@ -32,7 +32,7 @@
 
   <!-- OpenGraph / Social Card -->
   <meta property="og:type" content="website">
-  <meta property="og:title" content="JazzBell v0.0.2">
+  <meta property="og:title" content="JazzBell v0.0.3">
   <meta property="og:description" content="Play Classic (freeware clean-room 1992), Modern (WebGPU shaders & physics fixes), or Original (your JEZZBALL.EXE) in any browser.">
   <meta property="og:image" content="icons/og-card.png">
   <meta name="twitter:card" content="summary_large_image">
@@ -52,7 +52,7 @@
       <div class="brand-text">
         <div class="title-row">
           <h1>JazzBell</h1>
-          <span id="version-badge" class="ver-pill">v0.0.2</span>
+          <span id="version-badge" class="ver-pill">v0.0.3</span>
         </div>
         <span id="gpu-badge" class="badge">Initializing GPU…</span>
       </div>
@@ -87,7 +87,7 @@
         <dt>Captured</dt>
         <dd><span id="stat-cleared">0</span>% <small>/ 75%</small></dd>
       </div>
-      <div class="hud-stat">
+      <div class="hud-stat" id="time-stat">
         <dt>Time</dt>
         <dd><span id="stat-time">120</span>s</dd>
       </div>
@@ -100,6 +100,12 @@
     <div class="actions">
       <button type="button" id="btn-orient" class="btn btn-accent" aria-label="Toggle wall splitter orientation">
         <strong id="orient-label">Vertical ↕</strong>
+      </button>
+      <button type="button" id="btn-pause" class="btn" aria-pressed="false" aria-label="Pause or resume game">
+        <span id="pause-label">Pause</span>
+      </button>
+      <button type="button" id="btn-scores" class="btn">
+        Scores
       </button>
       <button type="button" id="btn-mute" class="btn" aria-pressed="false" aria-label="Mute or unmute sound and music">
         Sound: <strong id="mute-label">On</strong>
@@ -125,7 +131,27 @@
       <div id="banner-overlay" class="banner" hidden>
         <h2 id="banner-title">Chamber Secured!</h2>
         <p id="banner-subtitle">75% containment threshold reached.</p>
-        <button type="button" id="btn-banner-action" class="btn btn-accent">Next Level</button>
+
+        <form id="highscore-form" class="score-submit" hidden>
+          <label for="player-callsign">New Top-10 Record! Enter Callsign:</label>
+          <div class="score-submit-row">
+            <input
+              id="player-callsign"
+              name="callsign"
+              type="text"
+              maxlength="18"
+              autocomplete="nickname"
+              placeholder="Containment Ace"
+              required
+            >
+            <button type="submit" class="btn btn-accent">Record Score</button>
+          </div>
+        </form>
+
+        <div class="banner-actions">
+          <button type="button" id="btn-banner-action" class="btn btn-accent">Next Level</button>
+          <button type="button" id="btn-banner-scores" class="btn">Hall of Fame</button>
+        </div>
       </div>
     </div>
   </main>
@@ -135,9 +161,39 @@
       Modern Mode active — WebGPU shaders, bug fixes &amp; <em>Neon Containment</em> synthwave.
     </p>
     <p class="controls-hint">
-      Click fire · Right-click / <kbd>Space</kbd> rotate · Touch: Drag to aim &amp; flick axis, release to fire
+      Click fire · Right-click / <kbd>Space</kbd> rotate · <kbd>P</kbd> pause · Touch: Drag to aim &amp; flick axis, release to fire
     </p>
   </footer>
+
+  <dialog id="scores-dialog" closedby="any" aria-labelledby="scores-dialog-title">
+    <div class="dialog-inner">
+      <div class="dialog-header">
+        <h2 id="scores-dialog-title">High Score Hall of Fame</h2>
+        <form method="dialog">
+          <button type="submit" class="btn" value="close">Close</button>
+        </form>
+      </div>
+
+      <div tabindex="0" role="region" aria-labelledby="scores-table-caption" class="table-wrapper">
+        <table class="scores-table">
+          <caption id="scores-table-caption" class="sr-only">Top 10 local JazzBell high scores</caption>
+          <thead>
+            <tr>
+              <th scope="col">Player</th>
+              <th scope="col">Score</th>
+              <th scope="col">Level</th>
+              <th scope="col">Mode</th>
+            </tr>
+          </thead>
+          <tbody id="scores-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="dialog-footer-actions">
+        <button type="button" id="btn-reset-scores" class="btn">Reset Defaults</button>
+      </div>
+    </div>
+  </dialog>
 
   <dialog id="settings-dialog" closedby="any" aria-labelledby="dialog-title">
     <div class="dialog-inner">

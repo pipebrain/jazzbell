@@ -442,56 +442,100 @@ async function boot() {
     };
   };
 
-  let touchStart = null;
+  let pointerAnchor = null;
   canvas.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     engine.toggle_orientation();
     syncOrientLabel();
   });
 
+  canvas.addEventListener(
+    "wheel",
+    (e) => {
+      if (engine.splitter_mode() === "free") {
+        e.preventDefault();
+        const step = e.deltaY > 0 ? 7.5 : -7.5;
+        engine.rotate_aim_angle_deg(step);
+        syncOrientLabel();
+      }
+    },
+    { passive: false }
+  );
+
   canvas.addEventListener("pointermove", (e) => {
     const { nx, ny } = normCoords(e.clientX, e.clientY);
-    if (e.pointerType === "touch" && touchStart) {
-      const dx = e.clientX - touchStart.x;
-      const dy = e.clientY - touchStart.y;
-      if (Math.hypot(dx, dy) > 14) {
+    const splitter = engine.splitter_mode();
+
+    if (pointerAnchor) {
+      const dx = e.clientX - pointerAnchor.clientX;
+      const dy = e.clientY - pointerAnchor.clientY;
+      const dragDist = Math.hypot(dx, dy);
+
+      if (splitter === "free" && dragDist > 10) {
+        pointerAnchor.dragged = true;
+        // Aim 360-degree vector laser along exact drag angle anchored at initial press point!
+        const rect = canvas.getBoundingClientRect();
+        const dgx = (dx / Math.max(1, rect.width)) * 28.0;
+        const dgy = (dy / Math.max(1, rect.height)) * 20.0;
+        engine.set_aim_angle_rad(Math.atan2(dgy, dgx));
+        syncOrientLabel();
+        engine.set_aim_norm(pointerAnchor.nx, pointerAnchor.ny, true);
+        return;
+      }
+
+      if (e.pointerType !== "mouse" && dragDist > 14) {
         engine.set_orientation_horizontal(Math.abs(dx) >= Math.abs(dy));
         syncOrientLabel();
       }
     }
+
     engine.set_aim_norm(nx, ny, true);
   });
 
   canvas.addEventListener("pointerleave", () => {
-    engine.set_aim_norm(-1, -1, false);
+    if (!pointerAnchor) {
+      engine.set_aim_norm(-1, -1, false);
+    }
   });
 
   canvas.addEventListener("pointerdown", (e) => {
     unlockAudio();
     if (engine.is_paused()) return;
-    if (e.pointerType === "mouse") {
-      if (e.button === 2) return;
-      if (e.button === 0) {
-        const { nx, ny } = normCoords(e.clientX, e.clientY);
-        engine.fire_at_norm(nx, ny);
-      }
-    } else {
-      canvas.setPointerCapture(e.pointerId);
-      touchStart = { x: e.clientX, y: e.clientY };
-      const { nx, ny } = normCoords(e.clientX, e.clientY);
-      engine.set_aim_norm(nx, ny, true);
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+
+    const { nx, ny } = normCoords(e.clientX, e.clientY);
+    const splitter = engine.splitter_mode();
+
+    if (e.pointerType === "mouse" && splitter !== "free") {
+      engine.fire_at_norm(nx, ny);
+      return;
     }
+
+    // In Free-Angle mode (mouse or touch) or any touch mode: support press -> optional drag-aim -> release-to-fire
+    canvas.setPointerCapture(e.pointerId);
+    pointerAnchor = {
+      clientX: e.clientX,
+      clientY: e.clientY,
+      nx,
+      ny,
+      dragged: false,
+    };
+    engine.set_aim_norm(nx, ny, true);
   });
 
   canvas.addEventListener("pointerup", (e) => {
-    if (e.pointerType !== "mouse" && touchStart) {
-      const { nx, ny } = normCoords(e.clientX, e.clientY);
-      if (!engine.is_paused() && nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1) {
-        engine.fire_at_norm(nx, ny);
-      }
-      engine.set_aim_norm(-1, -1, false);
-      touchStart = null;
+    if (!pointerAnchor) return;
+    const { nx, ny } = normCoords(e.clientX, e.clientY);
+    const fireNx = pointerAnchor.dragged ? pointerAnchor.nx : nx;
+    const fireNy = pointerAnchor.dragged ? pointerAnchor.ny : ny;
+
+    if (!engine.is_paused() && fireNx >= 0 && fireNx <= 1 && fireNy >= 0 && fireNy <= 1) {
+      engine.fire_at_norm(fireNx, fireNy);
     }
+    if (e.pointerType !== "mouse") {
+      engine.set_aim_norm(-1, -1, false);
+    }
+    pointerAnchor = null;
   });
 
   btnOrient.addEventListener("click", () => {
@@ -534,6 +578,14 @@ async function boot() {
     if (e.code === "Space") {
       e.preventDefault();
       engine.toggle_orientation();
+      syncOrientLabel();
+    } else if (e.code === "KeyQ" || e.code === "BracketLeft") {
+      e.preventDefault();
+      engine.rotate_aim_angle_deg(-15.0);
+      syncOrientLabel();
+    } else if (e.code === "KeyE" || e.code === "BracketRight") {
+      e.preventDefault();
+      engine.rotate_aim_angle_deg(15.0);
       syncOrientLabel();
     } else if (e.code === "KeyP" || e.code === "Escape") {
       e.preventDefault();

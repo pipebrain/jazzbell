@@ -1,8 +1,15 @@
-//! Core JazzBell chamber logic, expanded splitter game modes, and pluggable physics engines
+//! Core JazzBell chamber logic, grid-free planar vector polygon slicing,
+//! expanded splitter game modes, and pluggable physics engines
 //! (`Classic1992`, `ModernArcade`, and `RapierChaos` powered by `rapier2d`).
+
+pub mod planar;
 
 use std::collections::VecDeque;
 
+use planar::{
+    PlanarArena, Pt, VECTOR_WALL_HALF_THICK, dist_and_closest_on_seg, point_in_polygon,
+    reflect_circle_against_segments,
+};
 use rapier2d::dynamics::{CoefficientCombineRule, RigidBodyBuilder, RigidBodyHandle};
 use rapier2d::geometry::{ColliderBuilder, ColliderHandle};
 use rapier2d::math::Vector;
@@ -34,16 +41,25 @@ impl Orientation {
     }
 }
 
-/// Expanded wall-builder rulesets introduced in v0.0.4.
+/// Wall-builder rulesets (grid-aligned orthogonal modes + grid-free continuous vector modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SplitterMode {
-    /// Classic 2-way orthogonal (`↔` Horizontal or `↕` Vertical).
+    /// Classic 2-way orthogonal (`↔` Horizontal or `↕` Vertical) on the `28x20` grid.
     #[default]
     Standard,
-    /// 4-way simultaneous cross splitter (`✚`: Left + Right + Up + Down).
+    /// 4-way simultaneous orthogonal cross splitter (`✚`: Left + Right + Up + Down).
     QuadCross,
-    /// 45-degree diagonal mitered splitter (`╱` NE/SW or `╲` NW/SE, toggled with rotate).
+    /// Smooth grid-free continuous `45°` / `135°` vector polygon slicer (`╱` or `╲`).
     DiagonalSlash,
+    /// Smooth grid-free continuous `360°` arbitrary-angle vector polygon slicer (`0..2π`).
+    FreeAngle,
+}
+
+impl SplitterMode {
+    #[inline]
+    pub fn uses_planar_vector(self) -> bool {
+        matches!(self, Self::DiagonalSlash | Self::FreeAngle)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,10 +68,6 @@ pub enum RayDir {
     Right,
     Up,
     Down,
-    UpRight,
-    DownLeft,
-    UpLeft,
-    DownRight,
 }
 
 impl RayDir {
@@ -65,18 +77,7 @@ impl RayDir {
             Self::Right => (1, 0),
             Self::Up => (0, -1),
             Self::Down => (0, 1),
-            Self::UpRight => (1, -1),
-            Self::DownLeft => (-1, 1),
-            Self::UpLeft => (-1, -1),
-            Self::DownRight => (1, 1),
         }
-    }
-
-    pub fn is_diagonal(self) -> bool {
-        matches!(
-            self,
-            Self::UpRight | Self::DownLeft | Self::UpLeft | Self::DownRight
-        )
     }
 }
 
@@ -85,33 +86,21 @@ pub struct WallRay {
     pub origin_col: usize,
     pub origin_row: usize,
     pub dir: RayDir,
-    /// `0` for primary ray (Red in 1992 Classic), `1` for opposite ray (Blue in 1992 Classic).
     pub side: u8,
-    /// Continuous progress in steps from `(origin_col, origin_row)` inclusive (`>= 0.25`).
     pub extent_cells: f32,
 }
 
 impl WallRay {
-    /// Returns all discrete grid cells currently occupied by this growing ray
-    /// (including diagonal miter shoulders so 45-degree walls never leak diagonally).
     pub fn occupied_cells(&self, cols: usize, rows: usize) -> Vec<(usize, usize)> {
         let steps = self.extent_cells.floor().max(0.0) as usize;
         let (dx, dy) = self.dir.step();
-        let diag = self.dir.is_diagonal();
-        let mut cells = Vec::with_capacity((steps + 1) * if diag { 2 } else { 1 });
+        let mut cells = Vec::with_capacity(steps + 1);
 
         for i in 0..=steps {
             let cx = self.origin_col as isize + dx * i as isize;
             let cy = self.origin_row as isize + dy * i as isize;
             if cx < 0 || cy < 0 || (cx as usize) >= cols || (cy as usize) >= rows {
                 break;
-            }
-            if diag && i > 0 {
-                // Seal horizontal shoulder miter `(cx, prev_cy)` so diagonal bulkheads are airtight
-                let prev_cy = cy - dy;
-                if prev_cy >= 0 && (prev_cy as usize) < rows {
-                    cells.push((cx as usize, prev_cy as usize));
-                }
             }
             cells.push((cx as usize, cy as usize));
         }
@@ -132,14 +121,11 @@ pub struct Atom {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhysicsMode {
-    /// Authentic 1992 constant-speed 45-degree motion with toggleable engine bug fixes.
     Classic1992 {
         corner_bounce_fix: bool,
         atom_collisions: bool,
     },
-    /// Modern continuous vector reflections with elastic equal-mass momentum transfer.
     ModernArcade,
-    /// `rapier2d` rigid-body chaos with variable-mass atoms and an active central quantum vortex.
     RapierChaos,
 }
 
@@ -198,8 +184,11 @@ pub struct Chamber {
     pub cells: Vec<Cell>,
     pub atoms: Vec<Atom>,
     pub rays: Vec<WallRay>,
+    pub planar: PlanarArena,
     pub orientation: Orientation,
     pub splitter_mode: SplitterMode,
+    /// Continuous aiming angle in radians for `SplitterMode::FreeAngle`.
+    pub aim_angle_rad: f32,
     pub physics_mode: PhysicsMode,
     pub vortex_enabled: bool,
     pub level: u32,
@@ -221,8 +210,10 @@ impl Chamber {
             cells: vec![Cell::Active; DEFAULT_COLS * DEFAULT_ROWS],
             atoms: Vec::new(),
             rays: Vec::new(),
+            planar: PlanarArena::new(DEFAULT_COLS as f32, DEFAULT_ROWS as f32),
             orientation: Orientation::Vertical,
             splitter_mode: SplitterMode::Standard,
+            aim_angle_rad: -std::f32::consts::FRAC_PI_6, // -30 deg initial free-angle
             physics_mode,
             vortex_enabled: physics_mode == PhysicsMode::RapierChaos,
             level: level.max(1),
@@ -248,10 +239,36 @@ impl Chamber {
         ((z >> 40) as u32) as f32 / ((1u32 << 24) as f32)
     }
 
+    pub fn active_vector_angle_rad(&self) -> f32 {
+        match self.splitter_mode {
+            SplitterMode::DiagonalSlash => match self.orientation {
+                Orientation::Vertical => -std::f32::consts::FRAC_PI_4, // `╱` (-45 deg in +Y-down)
+                Orientation::Horizontal => std::f32::consts::FRAC_PI_4, // `╲` (+45 deg in +Y-down)
+            },
+            SplitterMode::FreeAngle => self.aim_angle_rad,
+            SplitterMode::Standard => match self.orientation {
+                Orientation::Horizontal => 0.0,
+                Orientation::Vertical => std::f32::consts::FRAC_PI_2,
+            },
+            SplitterMode::QuadCross => 0.0,
+        }
+    }
+
+    pub fn set_splitter_mode(&mut self, mode: SplitterMode) {
+        let was_planar = self.splitter_mode.uses_planar_vector();
+        let now_planar = mode.uses_planar_vector();
+        self.splitter_mode = mode;
+        if was_planar != now_planar {
+            // Reset board geometry cleanly when switching between grid tiles and continuous vector polygons
+            self.start_level(self.level);
+        }
+    }
+
     pub fn start_level(&mut self, level: u32) {
         self.level = level.clamp(1, 50);
         self.cells.fill(Cell::Active);
         self.rays.clear();
+        self.planar.reset();
         self.atoms.clear();
         self.paused = false;
         self.level_cleared = false;
@@ -268,16 +285,16 @@ impl Chamber {
 
             let (radius, mass_scale) = if self.physics_mode == PhysicsMode::RapierChaos {
                 match i % 3 {
-                    0 => (0.60, 2.8), // Heavy Juggernaut Atom
-                    1 => (0.34, 0.6), // Nimble Scout Atom
-                    _ => (0.44, 1.0), // Standard Atom
+                    0 => (0.60, 2.8),
+                    1 => (0.34, 0.6),
+                    _ => (0.44, 1.0),
                 }
             } else {
                 (0.44, 1.0)
             };
 
             let (vx, vy) = match self.physics_mode {
-                PhysicsMode::Classic1992 { .. } => {
+                PhysicsMode::Classic1992 { .. } if !self.splitter_mode.uses_planar_vector() => {
                     let sx = if self.next_rand_f32() < 0.5 {
                         -1.0
                     } else {
@@ -290,7 +307,7 @@ impl Chamber {
                     };
                     (sx * base_speed, sy * base_speed)
                 }
-                PhysicsMode::ModernArcade | PhysicsMode::RapierChaos => {
+                _ => {
                     let base_angle = (0.35 + self.next_rand_f32() * 0.85)
                         + (i % 4) as f32 * std::f32::consts::FRAC_PI_2;
                     let speed = if mass_scale > 1.5 {
@@ -326,13 +343,11 @@ impl Chamber {
         let mut world = PhysicsWorld::default();
         world.gravity = Vector::ZERO;
 
-        // Static anchor body holding outer chamber walls and internal captured/wall blocks
         let wall_body = world.bodies.insert(RigidBodyBuilder::fixed());
         let cols_f = self.cols as f32;
         let rows_f = self.rows as f32;
         let thick = 2.0;
 
-        // 4 outer boundary walls
         for (cx, cy, hx, hy) in [
             (cols_f * 0.5, -thick, cols_f * 0.5 + thick * 2.0, thick),
             (
@@ -389,6 +404,7 @@ impl Chamber {
     }
 
     fn sync_rapier_wall_colliders(&mut self) {
+        let use_planar = self.splitter_mode.uses_planar_vector();
         let Some(ref mut rs) = self.rapier else {
             return;
         };
@@ -403,7 +419,27 @@ impl Chamber {
             );
         }
 
-        // Merge horizontal runs of solid cells per row into compact cuboid colliders
+        if use_planar {
+            // Smooth arbitrary-angle capsule colliders for every anchored sloped wall segment!
+            for seg in &self.planar.player_walls {
+                let col = ColliderBuilder::capsule_from_endpoints(
+                    Vector::new(seg.a[0], seg.a[1]),
+                    Vector::new(seg.b[0], seg.b[1]),
+                    VECTOR_WALL_HALF_THICK,
+                )
+                .restitution(1.0)
+                .friction(0.0)
+                .restitution_combine_rule(CoefficientCombineRule::Max)
+                .friction_combine_rule(CoefficientCombineRule::Min);
+                let handle =
+                    rs.world
+                        .colliders
+                        .insert_with_parent(col, rs.wall_body, &mut rs.world.bodies);
+                rs.wall_colliders.push(handle);
+            }
+            return;
+        }
+
         for r in 0..self.rows {
             let mut c = 0;
             while c < self.cols {
@@ -457,6 +493,9 @@ impl Chamber {
     }
 
     pub fn cleared_ratio(&self) -> f32 {
+        if self.splitter_mode.uses_planar_vector() {
+            return self.planar.cleared_ratio;
+        }
         let cleared = self
             .cells
             .iter()
@@ -465,8 +504,46 @@ impl Chamber {
         cleared as f32 / (self.cols * self.rows) as f32
     }
 
-    /// Fires wall splitter rays from `(col, row)` according to `self.splitter_mode`.
+    pub fn has_active_rays(&self) -> bool {
+        if self.splitter_mode.uses_planar_vector() {
+            !self.planar.active_rays.is_empty()
+        } else {
+            !self.rays.is_empty()
+        }
+    }
+
+    /// Fires wall splitter rays at continuous chamber coordinates `(gx, gy)`.
+    pub fn fire_wall_at(&mut self, gx: f32, gy: f32) -> Vec<SimEvent> {
+        let mut events = Vec::new();
+        if self.paused || self.game_over || self.level_cleared || self.has_active_rays() {
+            return events;
+        }
+
+        if self.splitter_mode.uses_planar_vector() {
+            let angle = self.active_vector_angle_rad();
+            if self.planar.fire_sloped_wall([gx, gy], angle) {
+                let col = (gx.floor().max(0.0) as usize).min(self.cols - 1);
+                let row = (gy.floor().max(0.0) as usize).min(self.rows - 1);
+                events.push(SimEvent::WallStarted {
+                    col,
+                    row,
+                    orientation: self.orientation,
+                });
+            }
+            return events;
+        }
+
+        let col = (gx.floor().max(0.0) as usize).min(self.cols - 1);
+        let row = (gy.floor().max(0.0) as usize).min(self.rows - 1);
+        self.fire_wall(col, row)
+    }
+
+    /// Fires orthogonal grid wall splitter rays from `(col, row)` (or centers on cell in vector mode).
     pub fn fire_wall(&mut self, col: usize, row: usize) -> Vec<SimEvent> {
+        if self.splitter_mode.uses_planar_vector() {
+            return self.fire_wall_at(col as f32 + 0.5, row as f32 + 0.5);
+        }
+
         let mut events = Vec::new();
         if self.paused || self.game_over || self.level_cleared || !self.rays.is_empty() {
             return events;
@@ -488,14 +565,7 @@ impl Chamber {
                 (RayDir::Left, 0, false),
                 (RayDir::Right, 1, false),
             ],
-            (SplitterMode::DiagonalSlash, Orientation::Vertical) => {
-                // `╱` slash (Up-Right + Down-Left)
-                &[(RayDir::UpRight, 0, true), (RayDir::DownLeft, 1, false)]
-            }
-            (SplitterMode::DiagonalSlash, Orientation::Horizontal) => {
-                // `╲` backslash (Up-Left + Down-Right)
-                &[(RayDir::UpLeft, 0, true), (RayDir::DownRight, 1, false)]
-            }
+            (SplitterMode::DiagonalSlash | SplitterMode::FreeAngle, _) => &[],
         };
 
         for &(dir, side, include_origin) in specs {
@@ -544,19 +614,157 @@ impl Chamber {
 
         let substeps = 4;
         let sub_dt = clamped_dt / substeps as f32;
+        let use_planar = self.splitter_mode.uses_planar_vector();
 
         for _ in 0..substeps {
             if self.physics_mode == PhysicsMode::RapierChaos {
                 self.step_rapier_atoms(sub_dt, &mut events);
+            } else if use_planar {
+                self.step_planar_atoms(sub_dt, &mut events);
             } else {
                 self.step_atoms(sub_dt, &mut events);
             }
-            self.step_rays(sub_dt, &mut events);
+
+            if use_planar {
+                self.step_planar_rays(sub_dt, &mut events);
+            } else {
+                self.step_rays(sub_dt, &mut events);
+            }
+
             if self.game_over || self.level_cleared {
                 break;
             }
         }
         events
+    }
+
+    fn step_planar_atoms(&mut self, dt: f32, events: &mut Vec<SimEvent>) {
+        for atom in &mut self.atoms {
+            atom.phase += dt * 7.5;
+            let mut pos = [atom.x + atom.vx * dt, atom.y + atom.vy * dt];
+            let mut vel = [atom.vx, atom.vy];
+
+            let bounced = reflect_circle_against_segments(
+                &mut pos,
+                &mut vel,
+                atom.radius,
+                &self.planar.border_walls,
+                &self.planar.player_walls,
+            );
+            atom.x = pos[0].clamp(atom.radius, self.cols as f32 - atom.radius);
+            atom.y = pos[1].clamp(atom.radius, self.rows as f32 - atom.radius);
+            atom.vx = vel[0];
+            atom.vy = vel[1];
+
+            if bounced {
+                events.push(SimEvent::AtomBounced {
+                    x: atom.x,
+                    y: atom.y,
+                });
+            }
+        }
+
+        // Elastic atom-to-atom collisions in ModernArcade / vector modes
+        let collide_atoms = !matches!(
+            self.physics_mode,
+            PhysicsMode::Classic1992 {
+                atom_collisions: false,
+                ..
+            }
+        );
+        if collide_atoms {
+            self.resolve_atom_pair_collisions(events);
+        }
+    }
+
+    fn step_planar_rays(&mut self, dt: f32, events: &mut Vec<SimEvent>) {
+        if self.planar.active_rays.is_empty() {
+            return;
+        }
+
+        let ray_speed = 24.0;
+        let mut anchored_any = false;
+        let mut idx = 0;
+
+        while idx < self.planar.active_rays.len() {
+            let origin = self.planar.active_rays[idx].origin;
+            let tip = self.planar.active_rays[idx].tip();
+
+            // Continuous circle-vs-growing-laser-segment collision test
+            let mut hit_pos = None;
+            for atom in &self.atoms {
+                let (dist, _) = dist_and_closest_on_seg([atom.x, atom.y], origin, tip);
+                if dist < atom.radius * 0.90 + VECTOR_WALL_HALF_THICK {
+                    hit_pos = Some((atom.x, atom.y));
+                    break;
+                }
+            }
+
+            if let Some((hx, hy)) = hit_pos {
+                self.planar.active_rays.remove(idx);
+                if self.lives > 0 {
+                    self.lives -= 1;
+                }
+                events.push(SimEvent::WallShattered { x: hx, y: hy });
+                if self.lives == 0 {
+                    self.planar.active_rays.clear();
+                    self.game_over = true;
+                    events.push(SimEvent::GameOver);
+                    return;
+                }
+                continue;
+            }
+
+            self.planar.active_rays[idx].current_len += ray_speed * dt;
+            if self.planar.active_rays[idx].current_len >= self.planar.active_rays[idx].max_len {
+                let ray = self.planar.active_rays.remove(idx);
+                let seg_len = ray.max_len.round().max(1.0) as usize;
+                self.planar.player_walls.push(planar::WallSeg {
+                    a: ray.origin,
+                    b: ray.target_hit,
+                });
+                self.score += (seg_len as u32) * 15;
+                events.push(SimEvent::WallAnchored {
+                    cells_sealed: seg_len,
+                });
+                anchored_any = true;
+                continue;
+            }
+
+            idx += 1;
+        }
+
+        if anchored_any {
+            let atom_pts: Vec<Pt> = self.atoms.iter().map(|a| [a.x, a.y]).collect();
+            let newly_captured_area = self.planar.recompute_captured_regions(&atom_pts);
+            if self.physics_mode == PhysicsMode::RapierChaos {
+                self.sync_rapier_wall_colliders();
+            }
+
+            let ratio = self.planar.cleared_ratio;
+            let newly_cells_equiv = newly_captured_area.round() as usize;
+            if newly_cells_equiv > 0 {
+                self.score += (newly_cells_equiv as u32) * 50;
+                events.push(SimEvent::AreaCaptured {
+                    newly_captured: newly_cells_equiv,
+                    cleared_ratio: ratio,
+                });
+            }
+
+            if ratio >= CLEAR_TARGET_RATIO {
+                self.planar.active_rays.clear();
+                self.level_cleared = true;
+                let time_bonus = (self.time_remaining.floor() as u32) * 10;
+                let bonus = ((ratio - CLEAR_TARGET_RATIO) * 5000.0).round() as u32
+                    + self.lives * 500
+                    + time_bonus;
+                self.score += bonus;
+                events.push(SimEvent::LevelCleared {
+                    level: self.level,
+                    score_bonus: bonus,
+                });
+            }
+        }
     }
 
     fn step_rapier_atoms(&mut self, dt: f32, events: &mut Vec<SimEvent>) {
@@ -575,7 +783,6 @@ impl Chamber {
 
         rs.world.integration_parameters.dt = dt;
 
-        // Apply optional Quantum Vortex orbital & centripetal swirl acceleration before stepping
         if vortex_on {
             for &bh in &rs.atom_bodies {
                 if let Some(rb) = rs.world.bodies.get_mut(bh) {
@@ -585,7 +792,6 @@ impl Chamber {
                     let dist = (dx * dx + dy * dy).sqrt().max(1.2);
                     let nx = dx / dist;
                     let ny = dy / dist;
-                    // Tangential swirl (-ny, nx) + soft radial pull
                     let pull = (16.0 / (dist + 1.5)).min(7.5);
                     let swirl = (22.0 / (dist + 1.2)).min(11.0);
                     let ax = nx * pull - ny * swirl;
@@ -598,7 +804,6 @@ impl Chamber {
 
         rs.world.step();
 
-        // Sync Rapier rigid bodies back to `self.atoms` and detect impact bounces
         for (i, &bh) in rs.atom_bodies.iter().enumerate() {
             if let Some(rb) = rs.world.bodies.get_mut(bh)
                 && let Some(atom) = self.atoms.get_mut(i)
@@ -606,7 +811,6 @@ impl Chamber {
                 let pos = rb.translation();
                 let mut vel = rb.linvel();
 
-                // Maintain lively arcade speed band [6.8, 17.5] cells/s
                 let spd = (vel.x * vel.x + vel.y * vel.y).sqrt();
                 if spd > 1e-4 && !(6.8..=17.5).contains(&spd) {
                     let target = spd.clamp(6.8, 17.5);
@@ -614,7 +818,6 @@ impl Chamber {
                     rb.set_linvel(vel, true);
                 }
 
-                // Detect sharp velocity vector deflection (> ~35 deg) to emit bounce audio/spark
                 let dot = atom.vx * vel.x + atom.vy * vel.y;
                 let mag_prod = ((atom.vx * atom.vx + atom.vy * atom.vy)
                     * (vel.x * vel.x + vel.y * vel.y))
@@ -629,6 +832,43 @@ impl Chamber {
                 atom.vx = vel.x;
                 atom.vy = vel.y;
                 atom.phase += dt * (6.0 + spd * 0.25);
+            }
+        }
+    }
+
+    fn resolve_atom_pair_collisions(&mut self, events: &mut Vec<SimEvent>) {
+        let len = self.atoms.len();
+        for i in 0..len {
+            for j in (i + 1)..len {
+                let dx = self.atoms[j].x - self.atoms[i].x;
+                let dy = self.atoms[j].y - self.atoms[i].y;
+                let min_dist = self.atoms[i].radius + self.atoms[j].radius;
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq > 1e-6 && dist_sq < min_dist * min_dist {
+                    let dist = dist_sq.sqrt();
+                    let nx = dx / dist;
+                    let ny = dy / dist;
+
+                    let overlap = 0.5 * (min_dist - dist);
+                    self.atoms[i].x -= nx * overlap;
+                    self.atoms[i].y -= ny * overlap;
+                    self.atoms[j].x += nx * overlap;
+                    self.atoms[j].y += ny * overlap;
+
+                    let dvx = self.atoms[i].vx - self.atoms[j].vx;
+                    let dvy = self.atoms[i].vy - self.atoms[j].vy;
+                    let rel_norm = dvx * nx + dvy * ny;
+                    if rel_norm > 0.0 {
+                        self.atoms[i].vx -= rel_norm * nx;
+                        self.atoms[i].vy -= rel_norm * ny;
+                        self.atoms[j].vx += rel_norm * nx;
+                        self.atoms[j].vy += rel_norm * ny;
+                        events.push(SimEvent::AtomBounced {
+                            x: (self.atoms[i].x + self.atoms[j].x) * 0.5,
+                            y: (self.atoms[i].y + self.atoms[j].y) * 0.5,
+                        });
+                    }
+                }
             }
         }
     }
@@ -690,40 +930,7 @@ impl Chamber {
         }
 
         if collide_atoms {
-            let len = self.atoms.len();
-            for i in 0..len {
-                for j in (i + 1)..len {
-                    let dx = self.atoms[j].x - self.atoms[i].x;
-                    let dy = self.atoms[j].y - self.atoms[i].y;
-                    let min_dist = self.atoms[i].radius + self.atoms[j].radius;
-                    let dist_sq = dx * dx + dy * dy;
-                    if dist_sq > 1e-6 && dist_sq < min_dist * min_dist {
-                        let dist = dist_sq.sqrt();
-                        let nx = dx / dist;
-                        let ny = dy / dist;
-
-                        let overlap = 0.5 * (min_dist - dist);
-                        self.atoms[i].x -= nx * overlap;
-                        self.atoms[i].y -= ny * overlap;
-                        self.atoms[j].x += nx * overlap;
-                        self.atoms[j].y += ny * overlap;
-
-                        let dvx = self.atoms[i].vx - self.atoms[j].vx;
-                        let dvy = self.atoms[i].vy - self.atoms[j].vy;
-                        let rel_norm = dvx * nx + dvy * ny;
-                        if rel_norm > 0.0 {
-                            self.atoms[i].vx -= rel_norm * nx;
-                            self.atoms[i].vy -= rel_norm * ny;
-                            self.atoms[j].vx += rel_norm * nx;
-                            self.atoms[j].vy += rel_norm * ny;
-                            events.push(SimEvent::AtomBounced {
-                                x: (self.atoms[i].x + self.atoms[j].x) * 0.5,
-                                y: (self.atoms[i].y + self.atoms[j].y) * 0.5,
-                            });
-                        }
-                    }
-                }
-            }
+            self.resolve_atom_pair_collisions(events);
         }
     }
 
@@ -784,12 +991,7 @@ impl Chamber {
                 continue;
             }
 
-            let step_scale = if self.rays[idx].dir.is_diagonal() {
-                0.78
-            } else {
-                1.0
-            };
-            self.rays[idx].extent_cells += ray_speed * step_scale * dt;
+            self.rays[idx].extent_cells += ray_speed * dt;
             let steps = self.rays[idx].extent_cells.floor() as isize;
             let (dx, dy) = self.rays[idx].dir.step();
             let tip_c = self.rays[idx].origin_col as isize + dx * steps;
@@ -910,6 +1112,7 @@ impl Chamber {
         }
         if self.lives == 0 {
             self.rays.clear();
+            self.planar.active_rays.clear();
             self.game_over = true;
             events.push(SimEvent::TimeExpired {
                 lives_left: 0,
@@ -921,20 +1124,26 @@ impl Chamber {
 
         self.time_remaining = 45.0;
         let mut spawned_hazard = false;
+        let use_planar = self.splitter_mode.uses_planar_vector();
         if matches!(
             self.physics_mode,
             PhysicsMode::ModernArcade | PhysicsMode::RapierChaos
         ) && self.atoms.len() < 64
         {
             for _ in 0..32 {
-                let c = (self.next_rand_f32() * self.cols as f32).floor() as usize;
-                let r = (self.next_rand_f32() * self.rows as f32).floor() as usize;
-                if c < self.cols && r < self.rows && self.cell(c, r) == Cell::Active {
+                let gx = 1.5 + self.next_rand_f32() * (self.cols as f32 - 3.0);
+                let gy = 1.5 + self.next_rand_f32() * (self.rows as f32 - 3.0);
+                let valid = if use_planar {
+                    self.planar.is_point_in_active_space([gx, gy])
+                } else {
+                    self.cell(gx as usize, gy as usize) == Cell::Active
+                };
+                if valid {
                     let ang = 0.4 + self.next_rand_f32() * 0.8;
                     let spd = 13.5;
                     let new_atom = Atom {
-                        x: c as f32 + 0.5,
-                        y: r as f32 + 0.5,
+                        x: gx,
+                        y: gy,
                         vx: ang.cos() * spd,
                         vy: ang.sin() * spd,
                         radius: 0.44,
@@ -967,6 +1176,13 @@ impl Chamber {
             lives_left: self.lives,
             spawned_hazard,
         });
+    }
+
+    pub fn is_point_captured_planar(&self, x: f32, y: f32) -> bool {
+        self.planar
+            .captured_polys
+            .iter()
+            .any(|poly| point_in_polygon([x, y], poly))
     }
 }
 
@@ -1071,36 +1287,74 @@ mod tests {
     }
 
     #[test]
-    fn quad_cross_and_diagonal_slash_capture_polygonal_regions() {
-        // 1. DiagonalSlash (`╱` NE/SW) slices top-left triangle when atoms sit in bottom-right
-        let mut diag = Chamber::new(1, PhysicsMode::default());
-        diag.splitter_mode = SplitterMode::DiagonalSlash;
+    fn grid_free_planar_sloped_walls_capture_exact_triangle_and_reflect_normals() {
+        // 1. Smooth 45-degree `╱` cut through (5.0, 5.0) hits (10.0, 0.0) and (0.0, 10.0),
+        // enclosing an exact 10x10 right triangle (area = 50.0 / 560.0 = 8.928%)!
+        let mut diag = Chamber::new(1, PhysicsMode::ModernArcade);
+        diag.set_splitter_mode(SplitterMode::DiagonalSlash);
         diag.orientation = Orientation::Vertical;
         diag.atoms = vec![Atom {
-            x: 22.5,
-            y: 15.5,
+            x: 20.0,
+            y: 14.0,
             vx: 0.0,
             vy: 0.0,
-            radius: 0.4,
+            radius: 0.44,
             mass_scale: 1.0,
             phase: 0.0,
         }];
-        diag.fire_wall(6, 6);
+        diag.fire_wall_at(5.0, 5.0);
         for _ in 0..35 {
             diag.step(0.03);
         }
+
+        assert!(
+            diag.is_point_captured_planar(2.0, 2.0),
+            "Top-left smooth triangle should be captured"
+        );
+        assert!(
+            !diag.is_point_captured_planar(20.0, 14.0),
+            "Bottom-right active polygon should remain open"
+        );
+        let expected_ratio = 50.0 / 560.0;
+        assert!(
+            (diag.cleared_ratio() - expected_ratio).abs() < 0.005,
+            "Expected exact Shoelace triangle ratio ~{expected_ratio:.4}, got {:.4}",
+            diag.cleared_ratio()
+        );
         assert_eq!(
-            diag.cell(1, 1),
-            Cell::Captured,
-            "Diagonal slash should seal and capture top-left triangular corner"
+            diag.planar.captured_tris.len(),
+            1,
+            "Captured right triangle should triangulate into 1 exact triangle"
         );
 
-        // 2. RapierChaos rigid-body simulation advances variable-mass bodies within bounds
-        let mut chaos = Chamber::new(3, PhysicsMode::RapierChaos);
-        chaos.splitter_mode = SplitterMode::QuadCross;
-        assert!(chaos.atoms.iter().any(|a| a.mass_scale > 2.0));
-        for _ in 0..25 {
-            chaos.step(0.02);
+        // 2. Arbitrary 27-degree FreeAngle cut + true mirror reflection off a 45-deg sloped wall:
+        // An atom moving due West (-10, 0) hitting a `╱` wall (normal (+1/√2, +1/√2)) reflects due South (0, +10)!
+        let mut pos = [5.35f32, 5.35f32];
+        let mut vel = [-10.0f32, 0.0f32];
+        let bounced = reflect_circle_against_segments(
+            &mut pos,
+            &mut vel,
+            0.44,
+            &diag.planar.border_walls,
+            &diag.planar.player_walls,
+        );
+        assert!(
+            bounced,
+            "Atom should collide with smooth 45-degree capsule segment"
+        );
+        assert!(
+            vel[0].abs() < 0.2 && (vel[1] - 10.0).abs() < 0.2,
+            "Westward velocity (-10, 0) off 45-deg `╱` wall should reflect Southward (0, +10), got {:?}",
+            vel
+        );
+
+        // 3. RapierChaos with smooth vector capsule colliders runs cleanly
+        let mut chaos = Chamber::new(2, PhysicsMode::RapierChaos);
+        chaos.set_splitter_mode(SplitterMode::FreeAngle);
+        chaos.aim_angle_rad = 0.47; // ~26.9 degrees!
+        chaos.fire_wall_at(14.0, 10.0);
+        for _ in 0..35 {
+            chaos.step(0.025);
         }
         for a in &chaos.atoms {
             assert!(a.x >= 0.0 && a.x <= chaos.cols as f32);

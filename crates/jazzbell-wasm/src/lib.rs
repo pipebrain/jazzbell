@@ -1,5 +1,5 @@
-//! WebAssembly + `wgpu` (WebGPU + Compute Shader particles with WebGL2 fallback)
-//! frontend for JazzBell v0.0.4.
+//! WebAssembly + `wgpu` (WebGPU + Compute Shader particles + Grid-Free Vector Slicing)
+//! frontend for JazzBell v0.0.5.
 
 pub mod atlas;
 
@@ -10,6 +10,8 @@ use bytemuck::{Pod, Zeroable};
 use jazzbell_extract::{BinaryFormat, DecodedBitmap, ExtractedWave, extract_from_bytes};
 #[cfg(target_arch = "wasm32")]
 use jazzbell_sim::Cell;
+#[cfg(target_arch = "wasm32")]
+use jazzbell_sim::planar::VECTOR_WALL_HALF_THICK;
 use jazzbell_sim::{Chamber, Orientation, PhysicsMode, SimEvent, SplitterMode};
 use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
@@ -42,8 +44,8 @@ struct GpuInstance {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ComputeParams {
-    sim: [f32; 4],   // (dt, cols, rows, vortex_active)
-    burst: [f32; 4], // (burst_x, burst_y, time_seed, burst_power)
+    sim: [f32; 4],
+    burst: [f32; 4],
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -93,9 +95,9 @@ pub struct JazzBellEngine {
     extracted_waves: Vec<ExtractedWave>,
     audio_events: Vec<String>,
     sparks: Vec<Spark>,
-    aim_cell: Option<(usize, usize)>,
+    aim_pos: Option<[f32; 2]>,
     elapsed_time: f32,
-    pending_burst: [f32; 3], // (x, y, power)
+    pending_burst: [f32; 3],
     compute_enabled: bool,
     imported_summary: String,
     #[cfg(target_arch = "wasm32")]
@@ -138,7 +140,6 @@ fn build_compute_particles(device: &wgpu::Device) -> GpuComputeParticles {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
 
-    // 2,048 ParticleState structs (32 bytes each)
     let state_bytes = vec![0u8; (COMPUTE_PARTICLE_COUNT as usize) * 32];
     let state_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("jazzbell-compute-states"),
@@ -146,7 +147,6 @@ fn build_compute_particles(device: &wgpu::Device) -> GpuComputeParticles {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
 
-    // Zero-copy STORAGE | VERTEX GpuInstance buffer (48 bytes per particle)
     let inst_zeros = vec![GpuInstance::zeroed(); COMPUTE_PARTICLE_COUNT as usize];
     let instance_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("jazzbell-compute-instances"),
@@ -472,7 +472,7 @@ impl JazzBellEngine {
             extracted_waves: Vec::new(),
             audio_events: Vec::with_capacity(32),
             sparks: Vec::with_capacity(256),
-            aim_cell: None,
+            aim_pos: None,
             elapsed_time: 0.0,
             pending_burst: [0.0, 0.0, 0.0],
             compute_enabled: true,
@@ -524,7 +524,7 @@ impl JazzBellEngine {
 
         let target_physics = match new_edition {
             VisualEdition::Classic | VisualEdition::Original => {
-                self.chamber.splitter_mode = SplitterMode::Standard;
+                self.chamber.set_splitter_mode(SplitterMode::Standard);
                 self.chamber.vortex_enabled = false;
                 PhysicsMode::Classic1992 {
                     corner_bounce_fix: false,
@@ -549,13 +549,16 @@ impl JazzBellEngine {
         }
     }
 
-    /// Configures v0.0.4 splitter mode (`"standard"`, `"quad"`, or `"diagonal"`).
+    /// Configures v0.0.5 splitter mode (`"standard"`, `"quad"`, `"diagonal"`, or `"free"`).
     pub fn set_splitter_mode(&mut self, splitter: &str) {
-        self.chamber.splitter_mode = match splitter {
+        let target = match splitter {
             "quad" => SplitterMode::QuadCross,
             "diagonal" => SplitterMode::DiagonalSlash,
+            "free" => SplitterMode::FreeAngle,
             _ => SplitterMode::Standard,
         };
+        self.chamber.set_splitter_mode(target);
+        self.sparks.clear();
     }
 
     pub fn splitter_mode(&self) -> String {
@@ -563,7 +566,18 @@ impl JazzBellEngine {
             SplitterMode::Standard => "standard".to_string(),
             SplitterMode::QuadCross => "quad".to_string(),
             SplitterMode::DiagonalSlash => "diagonal".to_string(),
+            SplitterMode::FreeAngle => "free".to_string(),
         }
+    }
+
+    pub fn set_aim_angle_rad(&mut self, angle_rad: f32) {
+        self.chamber.aim_angle_rad = angle_rad.rem_euclid(std::f32::consts::PI);
+    }
+
+    pub fn rotate_aim_angle_deg(&mut self, delta_deg: f32) -> String {
+        let rad = self.chamber.aim_angle_rad + delta_deg.to_radians();
+        self.chamber.aim_angle_rad = rad.rem_euclid(std::f32::consts::PI);
+        self.orientation_badge()
     }
 
     pub fn set_vortex_enabled(&mut self, enabled: bool) {
@@ -579,8 +593,17 @@ impl JazzBellEngine {
             (SplitterMode::Standard, Orientation::Horizontal) => "Horizontal ↔".to_string(),
             (SplitterMode::Standard, Orientation::Vertical) => "Vertical ↕".to_string(),
             (SplitterMode::QuadCross, _) => "Quad-Cross ✚".to_string(),
-            (SplitterMode::DiagonalSlash, Orientation::Vertical) => "Slash ╱".to_string(),
-            (SplitterMode::DiagonalSlash, Orientation::Horizontal) => "Backslash ╲".to_string(),
+            (SplitterMode::DiagonalSlash, Orientation::Vertical) => "Slope 45° ╱".to_string(),
+            (SplitterMode::DiagonalSlash, Orientation::Horizontal) => "Slope 135° ╲".to_string(),
+            (SplitterMode::FreeAngle, _) => {
+                let deg = self
+                    .chamber
+                    .aim_angle_rad
+                    .to_degrees()
+                    .rem_euclid(180.0)
+                    .round() as i32;
+                format!("Angle {deg}° ∠")
+            }
         }
     }
 
@@ -607,6 +630,10 @@ impl JazzBellEngine {
     }
 
     pub fn toggle_orientation(&mut self) -> String {
+        if self.chamber.splitter_mode == SplitterMode::FreeAngle {
+            // Rotate by +30 degrees on toggle click / right-click / Space in FreeAngle mode
+            return self.rotate_aim_angle_deg(30.0);
+        }
         self.chamber.orientation = self.chamber.orientation.toggle();
         self.orientation_badge()
     }
@@ -644,21 +671,21 @@ impl JazzBellEngine {
 
     pub fn set_aim_norm(&mut self, nx: f32, ny: f32, active: bool) {
         if !active || !(0.0..1.0).contains(&nx) || !(0.0..1.0).contains(&ny) {
-            self.aim_cell = None;
+            self.aim_pos = None;
             return;
         }
-        let col = ((nx * self.chamber.cols as f32).floor() as usize).min(self.chamber.cols - 1);
-        let row = ((ny * self.chamber.rows as f32).floor() as usize).min(self.chamber.rows - 1);
-        self.aim_cell = Some((col, row));
+        let gx = (nx * self.chamber.cols as f32).clamp(0.01, self.chamber.cols as f32 - 0.01);
+        let gy = (ny * self.chamber.rows as f32).clamp(0.01, self.chamber.rows as f32 - 0.01);
+        self.aim_pos = Some([gx, gy]);
     }
 
     pub fn fire_at_norm(&mut self, nx: f32, ny: f32) -> bool {
         if !(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny) {
             return false;
         }
-        let col = ((nx * self.chamber.cols as f32).floor() as usize).min(self.chamber.cols - 1);
-        let row = ((ny * self.chamber.rows as f32).floor() as usize).min(self.chamber.rows - 1);
-        let events = self.chamber.fire_wall(col, row);
+        let gx = (nx * self.chamber.cols as f32).clamp(0.05, self.chamber.cols as f32 - 0.05);
+        let gy = (ny * self.chamber.rows as f32).clamp(0.05, self.chamber.rows as f32 - 0.05);
+        let events = self.chamber.fire_wall_at(gx, gy);
         let started = !events.is_empty();
         self.process_events(&events);
         started
@@ -1035,7 +1062,6 @@ impl JazzBellEngine {
                 label: Some("jazzbell-encoder"),
             });
 
-        // 1. WebGPU Compute Pass (simulates 2,048 GPU particles into zero-copy vertex buffer)
         if run_compute && let Some(ref comp) = self.gpu.compute_particles {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("jazzbell-particle-compute"),
@@ -1061,7 +1087,6 @@ impl JazzBellEngine {
             },
         };
 
-        // 2. Render Pass: Layer 1 (grid tiles) -> Layer 2 (2,048 GPU compute particles) -> Layer 3 (vortex, beams, atoms, sparks)
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("jazzbell-pass"),
@@ -1109,13 +1134,17 @@ impl JazzBellEngine {
         let rows = self.chamber.rows as f32;
         let cw = 2.0 / cols;
         let ch = 2.0 / rows;
+        let screen_aspect =
+            self.gpu.config.width.max(1) as f32 / self.gpu.config.height.max(1) as f32;
+        let use_planar = self.chamber.splitter_mode.uses_planar_vector();
 
         let to_ndc = |gx: f32, gy: f32, gw: f32, gh: f32| -> [f32; 4] {
             [-1.0 + gx * cw, 1.0 - gy * ch, gw * cw, gh * ch]
         };
+        let pt_ndc = |p: [f32; 2]| -> [f32; 2] { [-1.0 + p[0] * cw, 1.0 - p[1] * ch] };
 
-        let mut tiles = Vec::with_capacity(self.chamber.cols * self.chamber.rows);
-        let mut fg = Vec::with_capacity(200);
+        let mut tiles = Vec::with_capacity(self.chamber.cols * self.chamber.rows + 64);
+        let mut fg = Vec::with_capacity(256);
 
         let tile_row_base = match self.edition {
             VisualEdition::Classic => 0usize,
@@ -1123,12 +1152,17 @@ impl JazzBellEngine {
             VisualEdition::Modern => 0usize,
         };
 
-        // 1. Chamber grid cells
+        // 1. Background grid cells (pure active wallpaper in planar vector mode; stateful in grid mode)
         for r in 0..self.chamber.rows {
             for c in 0..self.chamber.cols {
+                let cell_state = if use_planar {
+                    Cell::Active
+                } else {
+                    self.chamber.cell(c, r)
+                };
                 match self.edition {
                     VisualEdition::Modern => {
-                        let kind = match self.chamber.cell(c, r) {
+                        let kind = match cell_state {
                             Cell::Active => 0.0,
                             Cell::Captured => 1.0,
                             Cell::Wall => 2.0,
@@ -1140,7 +1174,7 @@ impl JazzBellEngine {
                         });
                     }
                     VisualEdition::Classic | VisualEdition::Original => {
-                        let tile_col = match self.chamber.cell(c, r) {
+                        let tile_col = match cell_state {
                             Cell::Active => 0,
                             Cell::Captured => 1,
                             Cell::Wall => 2,
@@ -1156,7 +1190,44 @@ impl JazzBellEngine {
             }
         }
 
-        // 2. Quantum Vortex Anomaly (when enabled)
+        // 1b. In planar vector mode, draw seamless ear-clipped captured polygon triangles right over captured zones
+        // (placed in `fg` so GPU compute particles stay masked behind captured regions!)
+        if use_planar {
+            let classic_fill = if self.edition == VisualEdition::Modern {
+                0.0
+            } else {
+                1.0
+            };
+            for tri in &self.chamber.planar.captured_tris {
+                let a = pt_ndc(tri[0]);
+                let b = pt_ndc(tri[1]);
+                let c = pt_ndc(tri[2]);
+                fg.push(GpuInstance {
+                    rect: [a[0], a[1], b[0], b[1]],
+                    color: [classic_fill, cols, rows, 1.0],
+                    extra: [9.0, 0.0, c[0], c[1]],
+                });
+            }
+
+            // Smooth SDF capsule bulkheads for all anchored sloped player walls
+            let wall_hw_iso = VECTOR_WALL_HALF_THICK * ch * 1.35;
+            let wall_style = if self.edition == VisualEdition::Modern {
+                0.0
+            } else {
+                2.0
+            };
+            for seg in &self.chamber.planar.player_walls {
+                let a = pt_ndc(seg.a);
+                let b = pt_ndc(seg.b);
+                fg.push(GpuInstance {
+                    rect: [a[0], a[1], b[0], b[1]],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    extra: [8.0, wall_style, wall_hw_iso, screen_aspect],
+                });
+            }
+        }
+
+        // 2. Quantum Vortex Anomaly
         if self.chamber.vortex_enabled {
             let vr = 3.4;
             fg.push(GpuInstance {
@@ -1166,106 +1237,84 @@ impl JazzBellEngine {
             });
         }
 
-        // 3. Aiming reticle / multi-mode laser guides
-        if self.chamber.rays.is_empty()
+        // 3. Aiming reticle / smooth vector laser sight
+        if !self.chamber.has_active_rays()
             && !self.chamber.level_cleared
             && !self.chamber.game_over
-            && let Some((ac, ar)) = self.aim_cell
-            && self.chamber.cell(ac, ar) == Cell::Active
+            && let Some([gx, gy]) = self.aim_pos
         {
-            match self.chamber.splitter_mode {
-                SplitterMode::Standard => match self.chamber.orientation {
-                    Orientation::Horizontal => {
-                        fg.push(GpuInstance {
-                            rect: to_ndc(0.0, ar as f32 + 0.38, cols, 0.24),
-                            color: [0.0, 0.94, 1.0, 0.24],
-                            extra: [3.0, 0.0, 0.0, 0.0],
-                        });
-                    }
-                    Orientation::Vertical => {
-                        fg.push(GpuInstance {
-                            rect: to_ndc(ac as f32 + 0.38, 0.0, 0.24, rows),
-                            color: [0.0, 0.94, 1.0, 0.24],
-                            extra: [3.0, 0.0, 0.0, 0.0],
-                        });
-                    }
-                },
-                SplitterMode::QuadCross => {
+            if use_planar {
+                let angle = self.chamber.active_vector_angle_rad();
+                if let Some((hit_a, hit_b)) = self.chamber.planar.preview_chord([gx, gy], angle) {
+                    let na = pt_ndc(hit_a);
+                    let nb = pt_ndc(hit_b);
+                    let no = pt_ndc([gx, gy]);
+                    let guide_hw = 0.14 * ch;
+                    // Primary half preview laser (cyan)
                     fg.push(GpuInstance {
-                        rect: to_ndc(0.0, ar as f32 + 0.38, cols, 0.24),
-                        color: [0.0, 0.94, 1.0, 0.22],
-                        extra: [3.0, 0.0, 0.0, 0.0],
+                        rect: [no[0], no[1], na[0], na[1]],
+                        color: [0.05, 0.95, 1.0, 0.42],
+                        extra: [8.0, 1.0, guide_hw, screen_aspect],
                     });
+                    // Opposite half preview laser (amber)
                     fg.push(GpuInstance {
-                        rect: to_ndc(ac as f32 + 0.38, 0.0, 0.24, rows),
-                        color: [1.0, 0.72, 0.12, 0.22],
-                        extra: [3.0, 0.0, 0.0, 0.0],
+                        rect: [no[0], no[1], nb[0], nb[1]],
+                        color: [1.0, 0.74, 0.12, 0.42],
+                        extra: [8.0, 1.0, guide_hw, screen_aspect],
+                    });
+                    // Exact sub-pixel launch reticle
+                    fg.push(GpuInstance {
+                        rect: to_ndc(gx - 0.35, gy - 0.35, 0.70, 0.70),
+                        color: [1.0, 0.80, 0.10, 0.92],
+                        extra: [5.0, 0.0, 0.0, 0.0],
                     });
                 }
-                SplitterMode::DiagonalSlash => {
-                    let dirs = if self.chamber.orientation == Orientation::Vertical {
-                        [(1isize, -1isize), (-1, 1)]
-                    } else {
-                        [(-1isize, -1isize), (1, 1)]
-                    };
-                    for (dx, dy) in dirs {
-                        let mut cx = ac as isize;
-                        let mut cy = ar as isize;
-                        while !self.chamber.is_solid(cx, cy) {
-                            fg.push(GpuInstance {
-                                rect: to_ndc(cx as f32 + 0.25, cy as f32 + 0.25, 0.5, 0.5),
-                                color: [0.25, 0.95, 1.0, 0.26],
-                                extra: [5.0, 0.0, 0.0, 0.0],
-                            });
-                            cx += dx;
-                            cy += dy;
-                        }
-                    }
-                }
-            }
-
-            if self.edition == VisualEdition::Modern {
-                fg.push(GpuInstance {
-                    rect: to_ndc(ac as f32 + 0.15, ar as f32 + 0.15, 0.7, 0.7),
-                    color: [1.0, 0.76, 0.05, 0.85],
-                    extra: [5.0, 0.0, 0.0, 0.0],
-                });
             } else {
-                let (u0, v0) = SpriteAtlas::tile_uv(5, 0);
-                fg.push(GpuInstance {
-                    rect: to_ndc(ac as f32, ar as f32, 1.0, 1.0),
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    extra: [10.0, 0.0, u0, v0],
-                });
-            }
-        }
+                let ac = (gx.floor().max(0.0) as usize).min(self.chamber.cols - 1);
+                let ar = (gy.floor().max(0.0) as usize).min(self.chamber.rows - 1);
+                if self.chamber.cell(ac, ar) == Cell::Active {
+                    match self.chamber.splitter_mode {
+                        SplitterMode::Standard => match self.chamber.orientation {
+                            Orientation::Horizontal => {
+                                fg.push(GpuInstance {
+                                    rect: to_ndc(0.0, ar as f32 + 0.38, cols, 0.24),
+                                    color: [0.0, 0.94, 1.0, 0.24],
+                                    extra: [3.0, 0.0, 0.0, 0.0],
+                                });
+                            }
+                            Orientation::Vertical => {
+                                fg.push(GpuInstance {
+                                    rect: to_ndc(ac as f32 + 0.38, 0.0, 0.24, rows),
+                                    color: [0.0, 0.94, 1.0, 0.24],
+                                    extra: [3.0, 0.0, 0.0, 0.0],
+                                });
+                            }
+                        },
+                        SplitterMode::QuadCross => {
+                            fg.push(GpuInstance {
+                                rect: to_ndc(0.0, ar as f32 + 0.38, cols, 0.24),
+                                color: [0.0, 0.94, 1.0, 0.22],
+                                extra: [3.0, 0.0, 0.0, 0.0],
+                            });
+                            fg.push(GpuInstance {
+                                rect: to_ndc(ac as f32 + 0.38, 0.0, 0.24, rows),
+                                color: [1.0, 0.72, 0.12, 0.22],
+                                extra: [3.0, 0.0, 0.0, 0.0],
+                            });
+                        }
+                        SplitterMode::DiagonalSlash | SplitterMode::FreeAngle => {}
+                    }
 
-        // 4. Active growing wall-splitter rays
-        for ray in &self.chamber.rays {
-            for (rc, rr) in ray.occupied_cells(self.chamber.cols, self.chamber.rows) {
-                match self.edition {
-                    VisualEdition::Modern => {
-                        let beam_color = if ray.side == 0 {
-                            [0.10, 0.94, 1.0, 0.96]
-                        } else {
-                            [1.0, 0.72, 0.12, 0.96]
-                        };
+                    if self.edition == VisualEdition::Modern {
                         fg.push(GpuInstance {
-                            rect: to_ndc(rc as f32 - 0.18, rr as f32 - 0.18, 1.36, 1.36),
-                            color: [beam_color[0], beam_color[1], beam_color[2], 0.24],
+                            rect: to_ndc(ac as f32 + 0.15, ar as f32 + 0.15, 0.7, 0.7),
+                            color: [1.0, 0.76, 0.05, 0.85],
                             extra: [5.0, 0.0, 0.0, 0.0],
                         });
+                    } else {
+                        let (u0, v0) = SpriteAtlas::tile_uv(5, 0);
                         fg.push(GpuInstance {
-                            rect: to_ndc(rc as f32 + 0.08, rr as f32 + 0.08, 0.84, 0.84),
-                            color: beam_color,
-                            extra: [3.0, 0.0, 0.0, 0.0],
-                        });
-                    }
-                    VisualEdition::Classic | VisualEdition::Original => {
-                        let tile_col = if ray.side == 0 { 3 } else { 4 };
-                        let (u0, v0) = SpriteAtlas::tile_uv(tile_col, tile_row_base);
-                        fg.push(GpuInstance {
-                            rect: to_ndc(rc as f32, rr as f32, 1.0, 1.0),
+                            rect: to_ndc(ac as f32, ar as f32, 1.0, 1.0),
                             color: [1.0, 1.0, 1.0, 1.0],
                             extra: [10.0, 0.0, u0, v0],
                         });
@@ -1274,7 +1323,68 @@ impl JazzBellEngine {
             }
         }
 
-        // 5. Bouncing Jezz-Atoms (with mass-class stripe tinting in Modern/RapierChaos)
+        // 4. Active growing wall-splitter rays (smooth continuous vector lasers OR orthogonal grid tiles)
+        if use_planar {
+            let halo_hw = 0.52 * ch;
+            let core_hw = 0.24 * ch;
+            for vray in &self.chamber.planar.active_rays {
+                let no = pt_ndc(vray.origin);
+                let nt = pt_ndc(vray.tip());
+                let col = match (self.edition, vray.side) {
+                    (VisualEdition::Modern, 0) => [0.05, 0.95, 1.0, 0.98],
+                    (VisualEdition::Modern, _) => [1.0, 0.72, 0.12, 0.98],
+                    (_, 0) => [0.92, 0.10, 0.18, 0.98],
+                    (_, _) => [0.15, 0.42, 0.96, 0.98],
+                };
+                // Outer soft plasma bloom
+                fg.push(GpuInstance {
+                    rect: [no[0], no[1], nt[0], nt[1]],
+                    color: [col[0], col[1], col[2], 0.30],
+                    extra: [8.0, 1.0, halo_hw, screen_aspect],
+                });
+                // Razor-sharp SDF laser core
+                fg.push(GpuInstance {
+                    rect: [no[0], no[1], nt[0], nt[1]],
+                    color: col,
+                    extra: [8.0, 1.0, core_hw, screen_aspect],
+                });
+            }
+        } else {
+            for ray in &self.chamber.rays {
+                for (rc, rr) in ray.occupied_cells(self.chamber.cols, self.chamber.rows) {
+                    match self.edition {
+                        VisualEdition::Modern => {
+                            let beam_color = if ray.side == 0 {
+                                [0.10, 0.94, 1.0, 0.96]
+                            } else {
+                                [1.0, 0.72, 0.12, 0.96]
+                            };
+                            fg.push(GpuInstance {
+                                rect: to_ndc(rc as f32 - 0.18, rr as f32 - 0.18, 1.36, 1.36),
+                                color: [beam_color[0], beam_color[1], beam_color[2], 0.24],
+                                extra: [5.0, 0.0, 0.0, 0.0],
+                            });
+                            fg.push(GpuInstance {
+                                rect: to_ndc(rc as f32 + 0.08, rr as f32 + 0.08, 0.84, 0.84),
+                                color: beam_color,
+                                extra: [3.0, 0.0, 0.0, 0.0],
+                            });
+                        }
+                        VisualEdition::Classic | VisualEdition::Original => {
+                            let tile_col = if ray.side == 0 { 3 } else { 4 };
+                            let (u0, v0) = SpriteAtlas::tile_uv(tile_col, tile_row_base);
+                            fg.push(GpuInstance {
+                                rect: to_ndc(rc as f32, rr as f32, 1.0, 1.0),
+                                color: [1.0, 1.0, 1.0, 1.0],
+                                extra: [10.0, 0.0, u0, v0],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Bouncing Jezz-Atoms
         let aspect_y =
             (self.gpu.config.width as f32 / cols) / (self.gpu.config.height.max(1) as f32 / rows);
         for atom in &self.chamber.atoms {
@@ -1284,11 +1394,11 @@ impl JazzBellEngine {
             match self.edition {
                 VisualEdition::Modern => {
                     let stripe_tint = if atom.mass_scale > 1.5 {
-                        [1.0, 0.42, 0.06, 1.0] // Heavy Juggernaut: blazing amber-orange stripes
+                        [1.0, 0.42, 0.06, 1.0]
                     } else if atom.mass_scale < 0.8 {
-                        [0.08, 0.78, 1.0, 1.0] // Nimble Scout: electric cyan stripes
+                        [0.08, 0.78, 1.0, 1.0]
                     } else {
-                        [0.92, 0.04, 0.18, 1.0] // Standard: classic crimson stripes
+                        [0.92, 0.04, 0.18, 1.0]
                     };
                     fg.push(GpuInstance {
                         rect: to_ndc(atom.x - rx + 0.08, atom.y - ry + 0.10, rx * 2.0, ry * 2.0),

@@ -2,7 +2,7 @@
   <img src="assets/brand/logo.svg" alt="JazzBell logo" width="168" height="168">
 </p>
 
-<h1 align="center">JazzBell <code>v0.0.4</code></h1>
+<h1 align="center">JazzBell <code>v0.0.5</code></h1>
 
 <p align="center">
   <strong>Clean-room Rust + WebGPU + WebAssembly engine for playing classic 1992 <em>JezzBall</em> on any device—featuring freeware Classic pixel art, Modern WebGPU shaders &amp; physics, and Bring-Your-Own Original <code>JEZZBALL.EXE</code> mode.</strong>
@@ -19,7 +19,7 @@
 | Mode | Graphics & Cabinet | Physics & Rules | Sound & Original Freeware Music |
 | :--- | :--- | :--- | :--- |
 | **Classic** *(Freeware)* | Clean-room 1992 VGA/Win3.1 nearest-neighbor pixel art: `#C0C0C0` 3D beveled silver walls, Bayer-dithered slate grid, Red/Blue dual construction bars & 8-frame pixel-art striped atoms. | Authentic 1992 `28×20` 45° constant-speed diagonal motion & independent dual splitter rays. | Clean-room 11,025 Hz 8-bit quantized retro PCM SFX + original ***Chamber '92*** OPL2 FM chiptune soundtrack. |
-| **Modern** *(Remastered)* | Procedural 2.5D WebGPU/WGSL shaders + **2,048 zero-copy WebGPU `@compute` plasma particles**, ray-shaded 3D rotating striped spheres, dual neon plasma beams &amp; expanding shockwave rings. | **Continuous Vector** *or* **`rapier2d` Rigid-Body Chaos** (variable-mass Juggernaut/Scout atoms + central Quantum Vortex), plus **2-Way**, **Quad-Cross (`✚`)**, and **45° Diagonal Slash (`╱` / `╲`)** wall splitters. | Spatial stereo-panned synth SFX (pitch-climbing capture chimes, sub-bass shatter, timeout klaxon) + original ***Neon Containment*** synthwave soundtrack. |
+| **Modern** *(Remastered)* | Procedural 2.5D WebGPU/WGSL shaders + **2,048 zero-copy WebGPU `@compute` plasma particles**, anti-aliased SDF capsule sloped walls, ear-clipped polygon fills, ray-shaded 3D rotating spheres &amp; shockwave rings. | **Continuous Vector** *or* **`rapier2d` Rigid-Body Chaos**, with **2-Way**, **Quad-Cross (`✚`)**, **Grid-Free Smooth `45°` Slope (`╱` / `╲`)**, and **`360°` Free-Angle Vector Slicer (`Free ∠`)** using planar half-edge polygon extraction &amp; Shoelace area capture. | Spatial stereo-panned synth SFX (pitch-climbing capture chimes, sub-bass shatter, timeout klaxon) + original ***Neon Containment*** synthwave soundtrack. |
 | **Original** *(BYOE)* | Decodes `RT_BITMAP` DIB sprites & tiles directly from your own `JEZZBALL.EXE` onto the GPU sprite atlas (cached locally in IndexedDB). | Authentic 1992 `28×20` chamber rules (with optional bug-fix overrides in Options). | Decodes embedded `RIFF WAVE` resources from your `JEZZBALL.EXE` / `.WAV` files via WebAudio `decodeAudioData` (with live Asset Inspector). |
 
 ## Play Now

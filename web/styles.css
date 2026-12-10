@@ -299,6 +299,27 @@ body[data-edition="original"] .canvas-frame {
   image-rendering: pixelated;
 }
 
+/* Authentic 1992 Win3.1 double-headed wallbuilder cursors (IDC_SIZEWE / IDC_SIZENS) */
+#chamber-canvas[data-cursor="ew-resize"] {
+  cursor: ew-resize;
+}
+
+#chamber-canvas[data-cursor="ns-resize"] {
+  cursor: ns-resize;
+}
+
+#chamber-canvas[data-cursor="move"] {
+  cursor: move;
+}
+
+#chamber-canvas[data-cursor="nesw-resize"] {
+  cursor: nesw-resize;
+}
+
+#chamber-canvas[data-cursor="nwse-resize"] {
+  cursor: nwse-resize;
+}
+
 .banner {
   position: absolute;
   inset: 0;

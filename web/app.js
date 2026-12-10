@@ -4,6 +4,7 @@ import { JazzBellAudio } from "./audio.js";
 const DB_NAME = "jazzbell-assets-v1";
 const STORE_NAME = "binaries";
 const PRIMARY_KEY = "primary-exe";
+const BUNDLE_KEY = "original-bundle-v2";
 const HIGHSCORES_KEY = "jazzbell-highscores-v1";
 
 const DEFAULT_HIGHSCORES = [
@@ -45,24 +46,131 @@ function openAssetDb() {
   });
 }
 
-async function saveBinaryToDb(filename, bytes) {
+async function saveAssetBundleToDb(entries) {
   const db = await openAssetDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readwrite");
-    tx.objectStore(STORE_NAME).put({ filename, bytes }, PRIMARY_KEY);
+    tx.objectStore(STORE_NAME).put(entries, BUNDLE_KEY);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
 }
 
-async function loadBinaryFromDb() {
+async function clearAssetBundleFromDb() {
+  const db = await openAssetDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    store.delete(BUNDLE_KEY);
+    store.delete(PRIMARY_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function loadAssetBundleFromDb() {
   const db = await openAssetDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readonly");
-    const req = tx.objectStore(STORE_NAME).get(PRIMARY_KEY);
-    req.onsuccess = () => resolve(req.result ?? null);
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.get(BUNDLE_KEY);
+    req.onsuccess = () => {
+      if (Array.isArray(req.result) && req.result.length > 0) {
+        resolve(req.result);
+        return;
+      }
+      const legacyReq = store.get(PRIMARY_KEY);
+      legacyReq.onsuccess = () => {
+        if (legacyReq.result && legacyReq.result.bytes) {
+          resolve([legacyReq.result]);
+        } else {
+          resolve([]);
+        }
+      };
+      legacyReq.onerror = () => resolve([]);
+    };
     req.onerror = () => reject(req.error);
   });
+}
+
+function isSupportedAssetFilename(name) {
+  return /\.(exe|dll|wav)$/i.test(name);
+}
+
+function readEntryFilesRecursive(entry, prefix = "") {
+  return new Promise((resolve) => {
+    if (!entry) {
+      resolve([]);
+      return;
+    }
+    if (entry.isFile) {
+      entry.file(
+        (file) => {
+          resolve([{ file, relPath: `${prefix}${file.name}` }]);
+        },
+        () => resolve([])
+      );
+      return;
+    }
+    if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const allEntries = [];
+      const pump = () => {
+        reader.readEntries(
+          async (batch) => {
+            if (!batch || batch.length === 0) {
+              const nested = await Promise.all(
+                allEntries.map((child) =>
+                  readEntryFilesRecursive(child, `${prefix}${entry.name}/`)
+                )
+              );
+              resolve(nested.flat());
+            } else {
+              allEntries.push(...batch);
+              pump();
+            }
+          },
+          () => resolve([])
+        );
+      };
+      pump();
+      return;
+    }
+    resolve([]);
+  });
+}
+
+async function extractDroppedAssetFiles(dataTransfer) {
+  if (!dataTransfer) return [];
+  if (dataTransfer.items && dataTransfer.items.length > 0) {
+    const entryPromises = [];
+    for (const item of dataTransfer.items) {
+      if (typeof item.webkitGetAsEntry === "function") {
+        const entry = item.webkitGetAsEntry();
+        if (entry) entryPromises.push(readEntryFilesRecursive(entry));
+      }
+    }
+    if (entryPromises.length > 0) {
+      const discovered = (await Promise.all(entryPromises))
+        .flat()
+        .filter((x) => isSupportedAssetFilename(x.file.name));
+
+      // If user dropped an entire DOS/Win3.1 installation tree (e.g. `JezzBall/` with `WINDOWS/`, `SB16/`, `cd/`),
+      // scope automatically to the directory containing `JEZZBALL.EXE` so unrelated OS/driver WAVs are ignored!
+      const jezzExe = discovered.find((x) => /^jezzball\.exe$/i.test(x.file.name));
+      if (jezzExe) {
+        const dirPrefix = jezzExe.relPath.slice(0, jezzExe.relPath.length - jezzExe.file.name.length);
+        const scoped = discovered.filter((x) => x.relPath.startsWith(dirPrefix));
+        if (scoped.length > 0) {
+          return scoped.map((x) => x.file);
+        }
+      }
+      if (discovered.length > 0) {
+        return discovered.map((x) => x.file);
+      }
+    }
+  }
+  return Array.from(dataTransfer.files || []).filter((f) => isSupportedAssetFilename(f.name));
 }
 
 function registerPwaServiceWorker() {
@@ -104,6 +212,7 @@ async function boot() {
   const assetStatus = document.getElementById("asset-status");
   const dialogReport = document.getElementById("dialog-asset-report");
   const assetGallery = document.getElementById("asset-gallery");
+  const btnClearAssets = document.getElementById("btn-clear-assets");
   const banner = document.getElementById("banner-overlay");
   const bannerTitle = document.getElementById("banner-title");
   const bannerSub = document.getElementById("banner-subtitle");
@@ -189,6 +298,17 @@ async function boot() {
 
   const syncOrientLabel = () => {
     orientLabel.textContent = engine.orientation_badge();
+    const splitter = engine.splitter_mode();
+    const orient = engine.orientation_name();
+    if (splitter === "standard") {
+      canvas.dataset.cursor = orient === "horizontal" ? "ew-resize" : "ns-resize";
+    } else if (splitter === "quad") {
+      canvas.dataset.cursor = "move";
+    } else if (splitter === "diagonal") {
+      canvas.dataset.cursor = orient === "horizontal" ? "nwse-resize" : "nesw-resize";
+    } else {
+      canvas.dataset.cursor = "crosshair";
+    }
   };
   syncOrientLabel();
 
@@ -248,6 +368,8 @@ async function boot() {
     }
     if (entries.length > 0) {
       await audio.loadOriginalWaves(entries);
+    } else {
+      audio.clearOriginalWaves();
     }
 
     assetGallery.innerHTML = "";
@@ -286,13 +408,23 @@ async function boot() {
     }
 
     assetGallery.hidden = bmpCount === 0 && waveCount === 0;
+    if (btnClearAssets) {
+      btnClearAssets.hidden = !engine.has_original_assets();
+    }
   };
 
+  let cachedAssetBundle = [];
+
   try {
-    const cached = await loadBinaryFromDb();
-    if (cached && cached.bytes) {
-      const summary = engine.import_asset_bytes(cached.filename, new Uint8Array(cached.bytes));
-      dialogReport.textContent = `Cached in IndexedDB: ${summary}`;
+    const cachedList = await loadAssetBundleFromDb();
+    if (cachedList.length > 0) {
+      for (const item of cachedList) {
+        if (item && item.bytes) {
+          engine.import_asset_bytes(item.filename, new Uint8Array(item.bytes));
+          cachedAssetBundle.push({ filename: item.filename, bytes: item.bytes });
+        }
+      }
+      dialogReport.textContent = `Cached in IndexedDB (${cachedAssetBundle.length} files): ${engine.asset_summary()}`;
       await syncExtractedAssetsToBrowser();
     }
   } catch (err) {
@@ -587,9 +719,17 @@ async function boot() {
       e.preventDefault();
       engine.rotate_aim_angle_deg(15.0);
       syncOrientLabel();
-    } else if (e.code === "KeyP" || e.code === "Escape") {
+    } else if (e.code === "KeyP" || e.code === "F3" || e.code === "Escape") {
       e.preventDefault();
       engine.toggle_pause();
+      syncPauseState();
+    } else if (e.code === "F2") {
+      e.preventDefault();
+      unlockAudio();
+      engine.restart_game();
+      scoreRecordedForRun = false;
+      highscoreForm.hidden = true;
+      banner.hidden = true;
       syncPauseState();
     }
   });
@@ -712,30 +852,61 @@ async function boot() {
     });
   }
 
-  const handleImportedFile = async (file) => {
-    if (!file) return;
-    try {
-      unlockAudio();
-      const buf = await file.arrayBuffer();
-      const summary = engine.import_asset_bytes(file.name, new Uint8Array(buf));
-      await saveBinaryToDb(file.name, buf);
+  const handleImportedFiles = async (fileList) => {
+    const files = Array.from(fileList || []).filter((f) => isSupportedAssetFilename(f.name));
+    if (files.length === 0) return;
+
+    unlockAudio();
+    // Sort so JEZZBALL.EXE loads before auxiliary DLLs/WAVs
+    files.sort((a, b) => {
+      const aJezz = /^jezzball\.exe$/i.test(a.name) ? 0 : 1;
+      const bJezz = /^jezzball\.exe$/i.test(b.name) ? 0 : 1;
+      return aJezz - bJezz || a.name.localeCompare(b.name);
+    });
+
+    const importedNames = [];
+    const errors = [];
+
+    for (const file of files) {
+      try {
+        const buf = await file.arrayBuffer();
+        engine.import_asset_bytes(file.name, new Uint8Array(buf));
+        const lower = file.name.toLowerCase();
+        const existingIdx = cachedAssetBundle.findIndex(
+          (item) => item.filename.toLowerCase() === lower
+        );
+        if (existingIdx >= 0) {
+          cachedAssetBundle[existingIdx] = { filename: file.name, bytes: buf };
+        } else {
+          cachedAssetBundle.push({ filename: file.name, bytes: buf });
+        }
+        importedNames.push(file.name);
+      } catch (err) {
+        errors.push(`${file.name}: ${err}`);
+      }
+    }
+
+    if (importedNames.length > 0) {
+      await saveAssetBundleToDb(cachedAssetBundle);
       await syncExtractedAssetsToBrowser();
 
-      dialogReport.textContent = `Imported & cached: ${summary}`;
+      dialogReport.textContent = `Imported ${importedNames.join(", ")} — ${engine.asset_summary()}`;
       const origRadio = document.querySelector('input[name="game-edition"][value="original"]');
       if (origRadio) origRadio.checked = true;
       engine.set_game_mode("original");
       audio.setMode("original");
       syncPhysicsControlsForMode("original");
+      syncOrientLabel();
       updateModeStatusBanner("original");
-    } catch (err) {
-      dialogReport.textContent = `Import error: ${err}`;
+    } else if (errors.length > 0) {
+      dialogReport.textContent = `Import error: ${errors.join(" · ")}`;
     }
   };
 
   exeInput.addEventListener("change", () => {
-    if (exeInput.files && exeInput.files[0]) {
-      handleImportedFile(exeInput.files[0]);
+    if (exeInput.files && exeInput.files.length > 0) {
+      handleImportedFiles(exeInput.files);
+      exeInput.value = "";
     }
   });
 
@@ -746,13 +917,26 @@ async function boot() {
   dropZone.addEventListener("dragleave", () => {
     dropZone.classList.remove("drag-active");
   });
-  dropZone.addEventListener("drop", (e) => {
+  dropZone.addEventListener("drop", async (e) => {
     e.preventDefault();
     dropZone.classList.remove("drag-active");
-    if (e.dataTransfer && e.dataTransfer.files[0]) {
-      handleImportedFile(e.dataTransfer.files[0]);
+    const files = await extractDroppedAssetFiles(e.dataTransfer);
+    if (files.length > 0) {
+      await handleImportedFiles(files);
     }
   });
+
+  if (btnClearAssets) {
+    btnClearAssets.addEventListener("click", async () => {
+      engine.clear_imported_assets();
+      audio.clearOriginalWaves();
+      cachedAssetBundle = [];
+      await clearAssetBundleFromDb().catch(() => {});
+      await syncExtractedAssetsToBrowser();
+      dialogReport.textContent = "Cleared cached Original disc assets.";
+      updateModeStatusBanner(engine.game_mode());
+    });
+  }
 
   const applyPhysicsOverride = () => {
     const selected = document.querySelector('input[name="physics-mode"]:checked');

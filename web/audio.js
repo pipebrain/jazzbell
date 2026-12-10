@@ -222,9 +222,14 @@ export class JazzBellAudio {
     );
   }
 
+  clearOriginalWaves() {
+    this.originalBuffers = [];
+    this.originalCueMap.clear();
+  }
+
   /**
-   * Decodes RIFF WAVE resources extracted from `JEZZBALL.EXE` / `.WAV` imports
-   * and maps them onto Original mode game cues.
+   * Decodes RIFF WAVE resources extracted from `JEZZBALL.EXE` or standalone disc `.WAV` imports
+   * (`BOUNCE.WAV`, `JEZZDEAD.WAV`, `NEWBALL.WAV`) and maps them onto Original mode game cues.
    */
   async loadOriginalWaves(waveEntries) {
     const ctx = this.ensureContext();
@@ -246,26 +251,30 @@ export class JazzBellAudio {
       }
     }
 
-    // Heuristic name + fallback positional mapping for Win16 JEZZBALL.EXE WAV resources
-    const assignByKeyword = (cue, patterns, fallbackIdx) => {
-      const hit = this.originalBuffers.find((w) =>
-        patterns.some((p) => w.name.toLowerCase().includes(p))
-      );
+    const assignByKeyword = (cue, patterns) => {
+      const hit = this.originalBuffers.find((w) => {
+        const lower = w.name.toLowerCase();
+        return patterns.some((p) => lower.includes(p));
+      });
       if (hit) {
         this.originalCueMap.set(cue, hit.buffer);
-      } else if (fallbackIdx < this.originalBuffers.length) {
-        this.originalCueMap.set(cue, this.originalBuffers[fallbackIdx].buffer);
       }
     };
 
     if (this.originalBuffers.length > 0) {
-      assignByKeyword("bounce", ["ball", "hit", "bounc", "tick"], 0);
-      assignByKeyword("wall_start", ["click", "start", "fire", "beam", "grow"], 1 % this.originalBuffers.length);
-      assignByKeyword("wall_lock", ["wall", "lock", "fill", "seal"], 2 % this.originalBuffers.length);
-      assignByKeyword("shatter", ["die", "ouch", "break", "crash", "lose", "life"], 3 % this.originalBuffers.length);
-      assignByKeyword("capture", ["clear", "area", "capt"], 2 % this.originalBuffers.length);
-      assignByKeyword("level_clear", ["win", "level", "applause", "tada", "done"], (this.originalBuffers.length - 1));
-      assignByKeyword("game_over", ["over", "end", "fail"], (this.originalBuffers.length - 1));
+      // Match `BOUNCE.WAV` before any generic "ball" token so `NEWBALL.WAV` is never mis-mapped to bounce
+      assignByKeyword("bounce", ["bounc", "hit", "tick"]);
+      if (!this.originalCueMap.has("bounce") && this.originalBuffers.length === 1) {
+        this.originalCueMap.set("bounce", this.originalBuffers[0].buffer);
+      }
+      assignByKeyword("wall_start", ["click", "start", "fire", "beam", "grow"]);
+      assignByKeyword("wall_lock", ["wall", "lock", "fill", "seal"]);
+      assignByKeyword("shatter", ["jezzdead", "dead", "die", "ouch", "break", "crash", "lose", "life"]);
+      assignByKeyword("timeout", ["timeout", "alarm", "jezzdead", "dead"]);
+      assignByKeyword("capture", ["clear", "area", "capt"]);
+      assignByKeyword("level_clear", ["newball", "win", "level", "applause", "tada", "done"]);
+      assignByKeyword("new_level", ["newball"]);
+      assignByKeyword("game_over", ["over", "end", "fail", "jezzdead", "dead"]);
     }
 
     return this.originalBuffers.length;
@@ -321,6 +330,17 @@ export class JazzBellAudio {
     if (this.mode === "original" && this.originalCueMap.has(cue)) {
       this.playBuffer(this.originalCueMap.get(cue), nx, cue === "bounce" ? 0.55 : 0.9);
       return;
+    }
+
+    if (cue === "new_level") {
+      return;
+    }
+
+    if (this.mode === "original" && this.originalBuffers.length > 0) {
+      // Authentic 1992 JezzBall had only BOUNCE.WAV, JEZZDEAD.WAV, and NEWBALL.WAV (silent wall fire/capture)
+      if (cue === "wall_start" || cue === "wall_lock" || cue === "capture") {
+        return;
+      }
     }
 
     if (this.mode === "classic" || this.mode === "original") {

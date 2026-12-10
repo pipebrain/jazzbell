@@ -1,32 +1,32 @@
 //! Clean-room 1992 freeware pixel-art sprite atlas (`Classic` mode) and
 //! dynamic runtime bitmap packer (`Original` mode from user-supplied `JEZZBALL.EXE`).
 //!
-//! Atlas layout: `256 x 128` RGBA8 (`8 x 4` grid of `32 x 32` tiles):
-//! - Row 0 (`y = 0..32`): Clean-room Classic tiles:
-//!   - `(0, 0)`: Active dark Bayer-dithered chamber cell
-//!   - `(1, 0)`: Captured pitch-black void cell
-//!   - `(2, 0)`: Win3.1 beveled `#C0C0C0` silver-gray wall brick
-//!   - `(3, 0)`: Primary growing ray segment (1992 Crimson Red)
-//!   - `(4, 0)`: Opposite growing ray segment (1992 Cobalt Blue)
-//!   - `(5, 0)`: Classic pixel-art aiming crosshair
-//! - Row 1 (`y = 32..64`, cols `0..8`): Clean-room Classic 8-frame pixel-art rotating striped atom
-//! - Row 2 (`y = 64..96`, cols `0..6`): `Original` mode tile slots (populated from `JEZZBALL.EXE`)
-//! - Row 3 (`y = 96..128`, cols `0..8`): `Original` mode atom sprite frames (populated from `JEZZBALL.EXE`)
+//! Atlas layout: `768 x 192` RGBA8 (`16 x 4` grid of `48 x 48` tiles; `LCM(16, 12) = 48` gives
+//! distortion-free `3x3` integer scaling for `16x16` Classic tiles and `3x4` integer scaling for
+//! authentic `16x12` `JEZZ-NEW` tiles, while `768 * 4 = 3072` aligns cleanly to 256-byte GPU rows):
+//! - Row 0 (`y = 0..48`): Clean-room Classic tiles (`(0..6, 0)`)
+//! - Row 1 (`y = 48..96`, cols `0..8`): Clean-room Classic 8-frame pixel-art rotating striped atom
+//! - Row 2 (`y = 96..144`, cols `0..6`): `Original` mode tile slots (populated from `JEZZBALL.EXE`)
+//! - Row 3 (`y = 144..192`, cols `0..11`): `Original` mode atom sprite frames (all 11 frames from `JEZZ-NEW`)
 
 use jazzbell_extract::DecodedBitmap;
 
-pub const ATLAS_W: usize = 256;
-pub const ATLAS_H: usize = 128;
-pub const TILE_SIZE: usize = 32;
+pub const ATLAS_COLS: usize = 16;
+pub const ATLAS_ROWS: usize = 4;
+pub const TILE_SIZE: usize = 48;
+pub const ATLAS_W: usize = ATLAS_COLS * TILE_SIZE;
+pub const ATLAS_H: usize = ATLAS_ROWS * TILE_SIZE;
 
 pub struct SpriteAtlas {
     pub rgba: Vec<u8>,
+    pub original_atom_frames: usize,
 }
 
 impl SpriteAtlas {
     pub fn new_cleanroom() -> Self {
         let mut atlas = Self {
             rgba: vec![0u8; ATLAS_W * ATLAS_H * 4],
+            original_atom_frames: 8,
         };
         atlas.paint_cleanroom_classic();
         // Seed Original rows (2..4) with cleanroom defaults until JEZZBALL.EXE is imported
@@ -37,7 +37,10 @@ impl SpriteAtlas {
 
     #[inline]
     pub fn tile_uv(col: usize, row: usize) -> (f32, f32) {
-        ((col as f32) / 8.0, (row as f32) / 4.0)
+        (
+            (col as f32) / (ATLAS_COLS as f32),
+            (row as f32) / (ATLAS_ROWS as f32),
+        )
     }
 
     fn set_px(&mut self, x: usize, y: usize, c: [u8; 4]) {
@@ -47,7 +50,7 @@ impl SpriteAtlas {
         }
     }
 
-    /// Sets a `2x2` chunky retro pixel inside a `32x32` tile using `16x16` logical pixel coords.
+    /// Sets a `3x3` chunky retro pixel inside a `48x48` tile using `16x16` logical pixel coords.
     fn set_tile_px16(
         &mut self,
         tile_col: usize,
@@ -59,10 +62,10 @@ impl SpriteAtlas {
         if lx >= 16 || ly >= 16 {
             return;
         }
-        let bx = tile_col * TILE_SIZE + lx * 2;
-        let by = tile_row * TILE_SIZE + ly * 2;
-        for dy in 0..2 {
-            for dx in 0..2 {
+        let bx = tile_col * TILE_SIZE + lx * 3;
+        let by = tile_row * TILE_SIZE + ly * 3;
+        for dy in 0..3 {
+            for dx in 0..3 {
                 self.set_px(bx + dx, by + dy, c);
             }
         }
@@ -247,8 +250,26 @@ impl SpriteAtlas {
         // Reset Original rows to clean-room fallback before overlaying extracted bitmaps
         self.copy_row(0, 2);
         self.copy_row(1, 3);
+        self.original_atom_frames = 8;
         if bitmaps.is_empty() {
             return 0;
+        }
+
+        // First priority: authentic 1992 18x2 composite sprite sheet (e.g. `JEZZ-NEW` 288x24 = 18x2 of 16x12)
+        for bmp in bitmaps {
+            if bmp.is_icon {
+                continue;
+            }
+            let w = bmp.width as usize;
+            let h = bmp.height as usize;
+            if w >= 18 * 8
+                && h >= 2 * 8
+                && w.is_multiple_of(18)
+                && h.is_multiple_of(2)
+                && (bmp.id.to_ascii_uppercase().contains("JEZZ") || (w / 18) * 3 == (h / 2) * 4)
+            {
+                return self.pack_jezz_18x2_sheet(bmp, w / 18, h / 2);
+            }
         }
 
         let mut populated = 0usize;
@@ -256,6 +277,9 @@ impl SpriteAtlas {
         let mut tile_slots_filled = 0usize;
 
         for bmp in bitmaps {
+            if bmp.is_icon {
+                continue;
+            }
             let w = bmp.width as usize;
             let h = bmp.height as usize;
             if w < 4 || h < 4 {
@@ -264,14 +288,13 @@ impl SpriteAtlas {
 
             let has_red_and_white = bitmap_has_red_and_white(bmp);
 
-            // Multi-frame horizontal or vertical sprite strip (e.g. rotating atom sheet in JEZZBALL.EXE)
+            // Multi-frame horizontal or vertical sprite strip
             if has_red_and_white && w >= h * 2 && (8..=64).contains(&h) {
                 let frames = (w / h).min(8);
                 for f in 0..frames {
                     self.blit_subrect_to_tile(bmp, f * h, 0, h, h, f, 3, true);
                     populated += 1;
                 }
-                // Fill remaining of the 8 rotation slots by cycling extracted frames
                 for f in frames..8 {
                     let src_f = f % frames;
                     self.blit_subrect_to_tile(bmp, src_f * h, 0, h, h, f, 3, true);
@@ -292,13 +315,11 @@ impl SpriteAtlas {
                 self.blit_subrect_to_tile(bmp, 0, 0, w, h, atom_frames_filled, 3, true);
                 atom_frames_filled += 1;
                 populated += 1;
-                // Mirror across remaining slots if fewer than 8 individual atom bitmaps exist
                 for f in atom_frames_filled..8 {
                     let src_col = f % atom_frames_filled;
                     self.copy_tile(src_col, 3, f, 3);
                 }
             } else if (4..=64).contains(&w) && (4..=64).contains(&h) && tile_slots_filled < 5 {
-                // Map extracted small tiles onto Original wall / grid / builder slots
                 let target_slot = match tile_slots_filled {
                     0 => 2, // Wall block first
                     1 => 0, // Active grid background
@@ -313,6 +334,65 @@ impl SpriteAtlas {
         }
 
         populated
+    }
+
+    /// Unpacks the 1992 `JEZZ-NEW` `18 x 2` tile sheet (`tw x th`, e.g. `16 x 12` in `288 x 24`):
+    /// - `(0, 0)`: Active chamber checkerboard cell -> `(0, 2)`
+    /// - `(16, 1)`: Captured pitch-black void cell -> `(1, 2)`
+    /// - `(16, 0)`: 2-rivet beveled silver wall brick -> `(2, 2)`
+    /// - `(17, 0)`: 2-rivet Crimson Red builder brick -> `(3, 2)`
+    /// - `(17, 1)`: 2-rivet Cobalt Blue builder brick -> `(4, 2)`
+    /// - `Cols 1..=11` (Rows 0 & 1): 11 rotating atom frames pre-composited over `(0, 0)` and `(0, 1)`.
+    ///   Taking the union pixel difference against both background phases recovers a lossless alpha mask!
+    fn pack_jezz_18x2_sheet(&mut self, bmp: &DecodedBitmap, tw: usize, th: usize) -> usize {
+        self.blit_subrect_to_tile(bmp, 0, 0, tw, th, 0, 2, false);
+        self.blit_subrect_to_tile(bmp, 16 * tw, th, tw, th, 1, 2, false);
+        self.blit_subrect_to_tile(bmp, 16 * tw, 0, tw, th, 2, 2, false);
+        self.blit_subrect_to_tile(bmp, 17 * tw, 0, tw, th, 3, 2, false);
+        self.blit_subrect_to_tile(bmp, 17 * tw, th, tw, th, 4, 2, false);
+
+        let bw = bmp.width as usize;
+        let px_rgb = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * bw + x) * 4;
+            [bmp.rgba[i], bmp.rgba[i + 1], bmp.rgba[i + 2]]
+        };
+
+        let mut fg_mask = vec![false; tw * th];
+        for ly in 0..th {
+            let bg0 = (0..tw).map(|lx| px_rgb(lx, ly)).collect::<Vec<_>>();
+            let bg1 = (0..tw).map(|lx| px_rgb(lx, th + ly)).collect::<Vec<_>>();
+            for lx in 0..tw {
+                fg_mask[ly * tw + lx] = (1..=11).any(|f| {
+                    px_rgb(f * tw + lx, ly) != bg0[lx] || px_rgb(f * tw + lx, th + ly) != bg1[lx]
+                });
+            }
+        }
+
+        for f in 1..=11 {
+            let dst_col = f - 1;
+            for ty in 0..TILE_SIZE {
+                let ly = (ty * th) / TILE_SIZE;
+                for tx in 0..TILE_SIZE {
+                    let lx = (tx * tw) / TILE_SIZE;
+                    let px = if fg_mask[ly * tw + lx] {
+                        let bg0 = px_rgb(lx, ly);
+                        let p0 = px_rgb(f * tw + lx, ly);
+                        let rgb = if p0 != bg0 {
+                            p0
+                        } else {
+                            px_rgb(f * tw + lx, th + ly)
+                        };
+                        [rgb[0], rgb[1], rgb[2], 255]
+                    } else {
+                        [0, 0, 0, 0]
+                    };
+                    self.set_px(dst_col * TILE_SIZE + tx, 3 * TILE_SIZE + ty, px);
+                }
+            }
+        }
+
+        self.original_atom_frames = 11;
+        16
     }
 
     fn copy_tile(&mut self, sc: usize, sr: usize, dc: usize, dr: usize) {
@@ -417,14 +497,84 @@ mod tests {
             width: 32,
             height: 16,
             bits_per_pixel: 8,
+            is_icon: false,
             rgba,
         };
 
         let packed = atlas.pack_original_bitmaps(&[strip]);
         assert_eq!(packed, 2);
+        assert_eq!(atlas.original_atom_frames, 8);
 
         // Corner of Original atom frame 0 (col=0, row=3) should be colorkeyed transparent (alpha=0)
         let corner_orig = ((3 * TILE_SIZE) * ATLAS_W) * 4;
         assert_eq!(atlas.rgba[corner_orig + 3], 0);
+    }
+
+    #[test]
+    fn unpacks_18x2_composite_sheet_with_11_differential_atom_frames() {
+        let (tw, th) = (16usize, 12usize);
+        let (w, h) = (18 * tw, 2 * th);
+        let mut rgba = vec![0u8; w * h * 4];
+
+        // Paint two distinct background grids in (0, 0) and (0, 1) and replicate across cols 1..=11
+        for ry in 0..2 {
+            for ly in 0..th {
+                for lx in 0..tw {
+                    let bg = if (lx + ly + ry) % 2 == 0 {
+                        [0xC0, 0xC0, 0xC0, 255]
+                    } else {
+                        [0x80, 0x80, 0x80, 255]
+                    };
+                    for col in 0..=11 {
+                        let p = ((ry * th + ly) * w + (col * tw + lx)) * 4;
+                        rgba[p..p + 4].copy_from_slice(&bg);
+                    }
+                }
+            }
+        }
+        // Paint central 8x6 ball across frames 1..=11 (including #808080 shading in frame 11!)
+        for f in 1..=11 {
+            let c = if f == 11 {
+                [0x80, 0x80, 0x80, 255]
+            } else {
+                [0xFF, 0x00, 0x00, 255]
+            };
+            for ry in 0..2 {
+                for ly in 3..9 {
+                    for lx in 4..12 {
+                        let p = ((ry * th + ly) * w + (f * tw + lx)) * 4;
+                        rgba[p..p + 4].copy_from_slice(&c);
+                    }
+                }
+            }
+        }
+        // Paint riveted silver wall at (16, 0) and red builder at (17, 0)
+        for ly in 0..th {
+            for lx in 0..tw {
+                let pw = (ly * w + (16 * tw + lx)) * 4;
+                rgba[pw..pw + 4].copy_from_slice(&[0xC0, 0xC0, 0xC0, 255]);
+                let pr = (ly * w + (17 * tw + lx)) * 4;
+                rgba[pr..pr + 4].copy_from_slice(&[0xFF, 0x00, 0x00, 255]);
+            }
+        }
+
+        let sheet = DecodedBitmap {
+            id: "JEZZ-NEW".to_string(),
+            width: w as u32,
+            height: h as u32,
+            bits_per_pixel: 4,
+            is_icon: false,
+            rgba,
+        };
+        let mut atlas = SpriteAtlas::new_cleanroom();
+        let slots = atlas.pack_original_bitmaps(&[sheet]);
+        assert_eq!(slots, 16);
+        assert_eq!(atlas.original_atom_frames, 11);
+
+        // Corner of frame 11 (col 10, row 3) is transparent, while center is opaque #808080 (recovered by union mask!)
+        let corner = (3 * TILE_SIZE * ATLAS_W + 10 * TILE_SIZE) * 4;
+        assert_eq!(atlas.rgba[corner + 3], 0);
+        let center = ((3 * TILE_SIZE + 24) * ATLAS_W + (10 * TILE_SIZE + 24)) * 4;
+        assert_eq!(&atlas.rgba[center..center + 4], &[0x80, 0x80, 0x80, 255]);
     }
 }

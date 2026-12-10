@@ -695,6 +695,7 @@ impl JazzBellEngine {
         self.chamber.score = 0;
         self.chamber.start_level(1);
         self.sparks.clear();
+        self.push_audio("new_level", 0.5, 1.0);
     }
 
     pub fn next_level(&mut self) {
@@ -705,20 +706,49 @@ impl JazzBellEngine {
         };
         self.chamber.start_level(target);
         self.sparks.clear();
+        self.push_audio("new_level", 0.5, target as f32);
+    }
+
+    pub fn clear_imported_assets(&mut self) {
+        self.extracted_bitmaps.clear();
+        self.extracted_waves.clear();
+        self.has_original_data = false;
+        self.atlas.pack_original_bitmaps(&[]);
+        #[cfg(target_arch = "wasm32")]
+        upload_atlas_pixels(&self.gpu.queue, &self.gpu.atlas_texture, &self.atlas.rgba);
+        self.imported_summary =
+            "Freeware clean-room & modern assets ready (drop JEZZBALL.EXE + WAVs for Original mode)"
+                .into();
     }
 
     pub fn import_asset_bytes(&mut self, filename: &str, bytes: &[u8]) -> Result<String, JsValue> {
+        let short_name = filename
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(filename)
+            .trim();
         let bundle = extract_from_bytes(bytes)
-            .map_err(|e| JsValue::from_str(&format!("{filename}: {e}")))?;
+            .map_err(|e| JsValue::from_str(&format!("{short_name}: {e}")))?;
 
         let fmt_label = match bundle.format {
-            BinaryFormat::Win16Ne => "Win16 NE (16-bit Windows 3.x)",
-            BinaryFormat::Win32Pe => "Win32 PE (32-bit Windows 95/NT)",
-            BinaryFormat::RiffWave => "RIFF WAVE Audio",
+            BinaryFormat::Win16Ne => "Win16 NE",
+            BinaryFormat::Win32Pe => "Win32 PE",
+            BinaryFormat::RiffWave => "RIFF WAVE",
         };
 
         if !bundle.bitmaps.is_empty() {
-            self.extracted_bitmaps = bundle.bitmaps.clone();
+            for mut bmp in bundle.bitmaps {
+                bmp.id = format!("{short_name}: {}", bmp.id);
+                if let Some(existing) = self
+                    .extracted_bitmaps
+                    .iter_mut()
+                    .find(|b| b.id.eq_ignore_ascii_case(&bmp.id))
+                {
+                    *existing = bmp;
+                } else {
+                    self.extracted_bitmaps.push(bmp);
+                }
+            }
             self.atlas.pack_original_bitmaps(&self.extracted_bitmaps);
             #[cfg(target_arch = "wasm32")]
             upload_atlas_pixels(&self.gpu.queue, &self.gpu.atlas_texture, &self.atlas.rgba);
@@ -726,12 +756,32 @@ impl JazzBellEngine {
 
         if !bundle.waves.is_empty() {
             if bundle.format == BinaryFormat::RiffWave {
-                self.extracted_waves.push(jazzbell_extract::ExtractedWave {
-                    id: filename.to_string(),
+                let wav = jazzbell_extract::ExtractedWave {
+                    id: short_name.to_string(),
                     wav_bytes: bytes.to_vec(),
-                });
+                };
+                if let Some(existing) = self
+                    .extracted_waves
+                    .iter_mut()
+                    .find(|w| w.id.eq_ignore_ascii_case(&wav.id))
+                {
+                    *existing = wav;
+                } else {
+                    self.extracted_waves.push(wav);
+                }
             } else {
-                self.extracted_waves = bundle.waves.clone();
+                for mut wav in bundle.waves {
+                    wav.id = format!("{short_name}: {}", wav.id);
+                    if let Some(existing) = self
+                        .extracted_waves
+                        .iter_mut()
+                        .find(|w| w.id.eq_ignore_ascii_case(&wav.id))
+                    {
+                        *existing = wav;
+                    } else {
+                        self.extracted_waves.push(wav);
+                    }
+                }
             }
         }
 
@@ -740,14 +790,18 @@ impl JazzBellEngine {
         }
 
         let summary = format!(
-            "{} — {} ({} resources, {} DIB bitmaps, {} WAV sounds)",
-            filename,
+            "{} ({}) — Total Original bundle: {} bitmaps/icons, {} WAV sounds",
+            short_name,
             fmt_label,
-            bundle.resources.len(),
             self.extracted_bitmaps.len(),
             self.extracted_waves.len()
         );
-        self.imported_summary = summary.clone();
+        self.imported_summary = format!(
+            "{} original bitmaps/icons ({}-frame atom) & {} WAV sounds active",
+            self.extracted_bitmaps.len(),
+            self.atlas.original_atom_frames,
+            self.extracted_waves.len()
+        );
         Ok(summary)
     }
 
@@ -1425,7 +1479,12 @@ impl JazzBellEngine {
                 VisualEdition::Classic | VisualEdition::Original => {
                     let norm_phase =
                         atom.phase.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
-                    let frame = ((norm_phase * 8.0).floor() as usize) & 7;
+                    let frame_count = if self.edition == VisualEdition::Original {
+                        self.atlas.original_atom_frames.max(1)
+                    } else {
+                        8
+                    };
+                    let frame = ((norm_phase * frame_count as f32).floor() as usize) % frame_count;
                     let (u0, v0) = SpriteAtlas::tile_uv(frame, tile_row_base + 1);
                     fg.push(GpuInstance {
                         rect: to_ndc(atom.x - rx, atom.y - ry, rx * 2.0, ry * 2.0),

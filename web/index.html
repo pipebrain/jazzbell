@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#0B132B">
-  <meta name="description" content="JazzBell v0.0.10 — Rust + WebGPU + WebAssembly engine with True 2D Thick-Polygon Boolean CSG slicing, diagnostic trace exporter, and Classic 1992 / Modern WebGPU / Rapier2D Chaos / Original JEZZBALL.EXE modes.">
-  <title>JazzBell v0.0.10</title>
+  <meta name="description" content="JazzBell v0.0.11 — Rust + WebGPU + WebAssembly engine with authentic 1992 JEZZBALL.EXE + WAV disc folder import, True 2D Thick-Polygon Boolean CSG slicing, and Classic / Modern / Rapier2D Chaos / Original modes.">
+  <title>JazzBell v0.0.11</title>
 
   <!-- Desktop & Vector Favicons -->
   <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
@@ -32,7 +32,7 @@
 
   <!-- OpenGraph / Social Card -->
   <meta property="og:type" content="website">
-  <meta property="og:title" content="JazzBell v0.0.10">
+  <meta property="og:title" content="JazzBell v0.0.11">
   <meta property="og:description" content="Play Classic (freeware clean-room 1992), Modern (WebGPU shaders & physics fixes), or Original (your JEZZBALL.EXE) in any browser.">
   <meta property="og:image" content="icons/og-card.png">
   <meta name="twitter:card" content="summary_large_image">
@@ -52,7 +52,7 @@
       <div class="brand-text">
         <div class="title-row">
           <h1>JazzBell</h1>
-          <span id="version-badge" class="ver-pill">v0.0.10</span>
+          <span id="version-badge" class="ver-pill">v0.0.11</span>
         </div>
         <span id="gpu-badge" class="badge">Initializing GPU…</span>
       </div>
@@ -143,10 +143,11 @@
   <main class="stage-wrap">
     <div id="original-notice" class="mode-callout" hidden>
       <p>
-        <strong>Original Mode</strong> uses bitmaps and WAV audio extracted from your own copy of <code>JEZZBALL.EXE</code>
-        (currently showing clean-room fallback sprites until imported).
+        <strong>Original Mode</strong> extracts the 11-frame <code>JEZZ-NEW</code> sprites &amp; icons from <code>JEZZBALL.EXE</code>
+        plus <code>BOUNCE.WAV</code>, <code>JEZZDEAD.WAV</code> &amp; <code>NEWBALL.WAV</code> from your disc folder
+        (showing clean-room fallback sprites until imported).
       </p>
-      <button type="button" id="btn-import-prompt" class="btn btn-accent">Import JEZZBALL.EXE</button>
+      <button type="button" id="btn-import-prompt" class="btn btn-accent">Import Disc Files</button>
     </div>
 
     <div class="canvas-frame">
@@ -185,7 +186,7 @@
       Modern Mode active — WebGPU shaders, bug fixes &amp; <em>Neon Containment</em> synthwave.
     </p>
     <p class="controls-hint">
-      Click (or drag in Free ∠) to fire · Right-click / <kbd>Space</kbd> / Wheel / <kbd>Q</kbd><kbd>E</kbd> rotate · <kbd>P</kbd> pause
+      Click (or drag in Free ∠) to fire · Right-click / <kbd>Space</kbd> / Wheel / <kbd>Q</kbd><kbd>E</kbd> rotate · <kbd>F2</kbd> new · <kbd>F3</kbd>/<kbd>P</kbd> pause
     </p>
   </footer>
 
@@ -253,17 +254,21 @@
       </section>
 
       <section class="dialog-section" aria-labelledby="byoe-heading">
-        <h3 id="byoe-heading">Original Mode — Import <code>JEZZBALL.EXE</code></h3>
-        <p>
-          Drop your 16-bit Windows <code>JEZZBALL.EXE</code>, <code>WEP4UTIL.DLL</code>, or <code>.WAV</code> files below.
-          Resources are extracted locally in WebAssembly and cached in IndexedDB for <strong>Original</strong> mode.
+        <h3 id="byoe-heading">Original Mode — Import <code>JEZZBALL.EXE</code> &amp; Disc <code>.WAV</code>s</h3>
+        <p id="exe-help">
+          Select all files in your disc folder (<code>JEZZBALL.EXE</code>, <code>WEP4UTIL.DLL</code>, <code>BOUNCE.WAV</code>,
+          <code>JEZZDEAD.WAV</code>, <code>NEWBALL.WAV</code>) or drag and drop the entire folder below.
+          Everything is decoded locally in WebAssembly and cached in IndexedDB.
         </p>
         <label class="file-drop" for="exe-input" id="drop-zone">
-          <span>Choose or drop <code>JEZZBALL.EXE</code> / <code>.DLL</code> / <code>.WAV</code></span>
-          <input id="exe-input" type="file" accept=".exe,.EXE,.dll,.DLL,.wav,.WAV">
+          <span>Choose files or drop your <code>JezzBall</code> / <code>cd</code> folder here</span>
+          <input id="exe-input" name="original-assets" type="file" multiple aria-describedby="exe-help" accept=".exe,.EXE,.dll,.DLL,.wav,.WAV">
         </label>
         <p id="dialog-asset-report" class="report-box" role="status">No external binary cached yet.</p>
         <div id="asset-gallery" class="asset-gallery" hidden></div>
+        <div class="dialog-footer-actions">
+          <button type="button" id="btn-clear-assets" class="btn" hidden>Clear Cached Disc Assets</button>
+        </div>
       </section>
 
       <section class="dialog-section" aria-labelledby="physics-heading">

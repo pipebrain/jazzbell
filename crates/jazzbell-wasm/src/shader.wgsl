@@ -127,7 +127,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceInput) -> VertexOutput
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let atlas_uv = vec2<f32>(in.extra.z + in.uv.x * 0.125, in.extra.w + in.uv.y * 0.25);
+    let atlas_uv = vec2<f32>(in.extra.z + in.uv.x * 0.0625, in.extra.w + in.uv.y * 0.25);
     let atlas_sample = textureSample(atlas_tex, atlas_sampler, atlas_uv);
     let side_fw = clamp(fwidth(in.uv.y), 1e-3, 0.18);
 

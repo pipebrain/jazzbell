@@ -53,6 +53,8 @@ pub struct DecodedBitmap {
     pub width: u32,
     pub height: u32,
     pub bits_per_pixel: u16,
+    /// True when decoded from `RT_ICON` or `RT_CURSOR` (for Asset Inspector display rather than chamber tiles).
+    pub is_icon: bool,
     /// Top-down RGBA8 pixels (`width * height * 4` bytes).
     pub rgba: Vec<u8>,
 }
@@ -257,6 +259,16 @@ fn parse_win16_ne(data: &[u8], ne_off: usize) -> Result<ExtractedBundle, Extract
                 && let Ok(decoded) = decode_dib_to_rgba(&id_label, payload)
             {
                 bitmaps.push(decoded);
+            } else if effective_kind == ResourceKind::Icon
+                && let Ok(decoded) = decode_icon_dib_to_rgba(&format!("ICON {id_label}"), payload)
+            {
+                bitmaps.push(decoded);
+            } else if effective_kind == ResourceKind::Cursor
+                && payload.len() > 4
+                && let Ok(decoded) =
+                    decode_icon_dib_to_rgba(&format!("CURSOR {id_label}"), &payload[4..])
+            {
+                bitmaps.push(decoded);
             } else if effective_kind == ResourceKind::WaveAudio && payload.starts_with(b"RIFF") {
                 let riff_len = read_u32_le(payload, 4)
                     .map(|n| (n as usize).saturating_add(8).min(payload.len()))
@@ -323,33 +335,44 @@ fn parse_win32_pe_waves(data: &[u8]) -> Result<ExtractedBundle, ExtractError> {
     })
 }
 
-/// Decodes a headerless Windows `RT_BITMAP` DIB (`BITMAPINFOHEADER` + palette + rows) to RGBA8.
+/// Decodes a headerless Windows `RT_BITMAP` DIB (`BITMAPCOREHEADER` or `BITMAPINFOHEADER`,
+/// supporting uncompressed `BI_RGB`, `BI_RLE8`, and `BI_RLE4`) to top-down RGBA8.
 pub fn decode_dib_to_rgba(id: &str, dib: &[u8]) -> Result<DecodedBitmap, ExtractError> {
-    if dib.len() < 40 {
-        return Err(ExtractError::InvalidDib("DIB smaller than 40-byte header"));
+    if dib.len() < 12 {
+        return Err(ExtractError::InvalidDib("DIB smaller than 12-byte header"));
     }
     let header_size = read_u32_le(dib, 0)? as usize;
-    if header_size < 40 || header_size > dib.len() {
+    if header_size > dib.len() || (header_size != 12 && header_size < 40) {
         return Err(ExtractError::InvalidDib("unsupported DIB header size"));
     }
 
-    let width_i = read_i32_le(dib, 4)?;
-    let height_i = read_i32_le(dib, 8)?;
-    if width_i <= 0 || height_i == 0 || width_i > 4096 || height_i.unsigned_abs() > 4096 {
-        return Err(ExtractError::InvalidDib("invalid DIB dimensions"));
-    }
-    let width = width_i as u32;
-    let top_down = height_i < 0;
-    let height = height_i.unsigned_abs();
-
-    let bpp = read_u16_le(dib, 14)?;
-    let compression = read_u32_le(dib, 16)?;
-    if compression != 0 {
-        return Err(ExtractError::InvalidDib(
-            "compressed RLE DIB not yet supported",
-        ));
-    }
-    let clr_used = read_u32_le(dib, 32)? as usize;
+    let (width, height, top_down, bpp, compression, clr_used, rgb_triple) = if header_size == 12 {
+        let w = read_u16_le(dib, 4)? as u32;
+        let h = read_u16_le(dib, 6)? as u32;
+        let bpp = read_u16_le(dib, 10)?;
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return Err(ExtractError::InvalidDib("invalid OS/2 DIB dimensions"));
+        }
+        (w, h, false, bpp, 0u32, 0usize, true)
+    } else {
+        let width_i = read_i32_le(dib, 4)?;
+        let height_i = read_i32_le(dib, 8)?;
+        if width_i <= 0 || height_i == 0 || width_i > 4096 || height_i.unsigned_abs() > 4096 {
+            return Err(ExtractError::InvalidDib("invalid DIB dimensions"));
+        }
+        let bpp = read_u16_le(dib, 14)?;
+        let compression = read_u32_le(dib, 16)?;
+        let clr_used = read_u32_le(dib, 32)? as usize;
+        (
+            width_i as u32,
+            height_i.unsigned_abs(),
+            height_i < 0,
+            bpp,
+            compression,
+            clr_used,
+            false,
+        )
+    };
 
     let palette_entries = match bpp {
         1 | 4 | 8 => {
@@ -363,61 +386,116 @@ pub fn decode_dib_to_rgba(id: &str, dib: &[u8]) -> Result<DecodedBitmap, Extract
         _ => return Err(ExtractError::InvalidDib("unsupported DIB bit depth")),
     };
 
+    let pal_entry_bytes = if rgb_triple { 3 } else { 4 };
     let palette_off = header_size;
     let pixel_off = palette_off
-        .checked_add(palette_entries * 4)
+        .checked_add(palette_entries * pal_entry_bytes)
         .ok_or(ExtractError::InvalidDib("palette overflow"))?;
     if pixel_off > dib.len() {
         return Err(ExtractError::InvalidDib("DIB truncated before pixel array"));
     }
 
-    let row_stride = ((width as usize * bpp as usize).div_ceil(32)) * 4;
-    let required_end = pixel_off
-        .checked_add(row_stride * height as usize)
-        .ok_or(ExtractError::InvalidDib("pixel buffer overflow"))?;
-    if required_end > dib.len() {
-        return Err(ExtractError::InvalidDib("DIB pixel rows truncated"));
-    }
-
     let mut rgba = vec![0u8; (width * height * 4) as usize];
-    for out_y in 0..height {
-        let src_row_idx = if top_down {
-            out_y as usize
-        } else {
-            (height - 1 - out_y) as usize
-        };
-        let row = &dib[pixel_off + src_row_idx * row_stride..][..row_stride];
 
-        for x in 0..width as usize {
-            let (r, g, b, a) = match bpp {
-                1 => {
-                    let bit = (row[x / 8] >> (7 - (x % 8))) & 1;
-                    read_palette_entry(dib, palette_off, bit as usize, palette_entries)
-                }
-                4 => {
-                    let byte = row[x / 2];
-                    let idx = if x % 2 == 0 { byte >> 4 } else { byte & 0x0F };
-                    read_palette_entry(dib, palette_off, idx as usize, palette_entries)
-                }
-                8 => read_palette_entry(dib, palette_off, row[x] as usize, palette_entries),
-                24 => (row[x * 3 + 2], row[x * 3 + 1], row[x * 3], 255),
-                32 => {
-                    let alpha = row[x * 4 + 3];
-                    (
-                        row[x * 4 + 2],
-                        row[x * 4 + 1],
-                        row[x * 4],
-                        if alpha == 0 { 255 } else { alpha },
-                    )
-                }
-                _ => unreachable!(),
-            };
+    match compression {
+        0 => {
+            let row_stride = ((width as usize * bpp as usize).div_ceil(32)) * 4;
+            let required_end = pixel_off
+                .checked_add(row_stride * height as usize)
+                .ok_or(ExtractError::InvalidDib("pixel buffer overflow"))?;
+            if required_end > dib.len() {
+                return Err(ExtractError::InvalidDib("DIB pixel rows truncated"));
+            }
 
-            let dst = ((out_y as usize * width as usize + x) * 4) as usize;
-            rgba[dst] = r;
-            rgba[dst + 1] = g;
-            rgba[dst + 2] = b;
-            rgba[dst + 3] = a;
+            for out_y in 0..height {
+                let src_row_idx = if top_down {
+                    out_y as usize
+                } else {
+                    (height - 1 - out_y) as usize
+                };
+                let row = &dib[pixel_off + src_row_idx * row_stride..][..row_stride];
+
+                for x in 0..width as usize {
+                    let (r, g, b, a) = match bpp {
+                        1 => {
+                            let bit = (row[x / 8] >> (7 - (x % 8))) & 1;
+                            read_palette_entry_ext(
+                                dib,
+                                palette_off,
+                                bit as usize,
+                                palette_entries,
+                                pal_entry_bytes,
+                            )
+                        }
+                        4 => {
+                            let byte = row[x / 2];
+                            let idx = if x % 2 == 0 { byte >> 4 } else { byte & 0x0F };
+                            read_palette_entry_ext(
+                                dib,
+                                palette_off,
+                                idx as usize,
+                                palette_entries,
+                                pal_entry_bytes,
+                            )
+                        }
+                        8 => read_palette_entry_ext(
+                            dib,
+                            palette_off,
+                            row[x] as usize,
+                            palette_entries,
+                            pal_entry_bytes,
+                        ),
+                        24 => (row[x * 3 + 2], row[x * 3 + 1], row[x * 3], 255),
+                        32 => {
+                            let alpha = row[x * 4 + 3];
+                            (
+                                row[x * 4 + 2],
+                                row[x * 4 + 1],
+                                row[x * 4],
+                                if alpha == 0 { 255 } else { alpha },
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
+
+                    let dst = (out_y as usize * width as usize + x) * 4;
+                    rgba[dst] = r;
+                    rgba[dst + 1] = g;
+                    rgba[dst + 2] = b;
+                    rgba[dst + 3] = a;
+                }
+            }
+        }
+        1 if bpp == 8 => {
+            decode_rle8(
+                dib,
+                pixel_off,
+                palette_off,
+                palette_entries,
+                pal_entry_bytes,
+                width as usize,
+                height as usize,
+                top_down,
+                &mut rgba,
+            );
+        }
+        2 if bpp == 4 => {
+            decode_rle4(
+                dib,
+                pixel_off,
+                palette_off,
+                palette_entries,
+                pal_entry_bytes,
+                width as usize,
+                height as usize,
+                top_down,
+                &mut rgba,
+            );
+        }
+        _ => {
+            return Err(ExtractError::InvalidDib(
+                "unsupported DIB compression format",
+            ));
         }
     }
 
@@ -426,21 +504,333 @@ pub fn decode_dib_to_rgba(id: &str, dib: &[u8]) -> Result<DecodedBitmap, Extract
         width,
         height,
         bits_per_pixel: bpp,
+        is_icon: false,
         rgba,
     })
 }
 
-fn read_palette_entry(
+/// Decodes a Windows `RT_ICON` or `RT_CURSOR` DIB (XOR color rows + 1bpp AND mask) to RGBA8.
+pub fn decode_icon_dib_to_rgba(id: &str, dib: &[u8]) -> Result<DecodedBitmap, ExtractError> {
+    if dib.len() < 40 {
+        return Err(ExtractError::InvalidDib("Icon DIB smaller than 40 bytes"));
+    }
+    let header_size = read_u32_le(dib, 0)? as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return Err(ExtractError::InvalidDib("invalid Icon DIB header size"));
+    }
+    let width_i = read_i32_le(dib, 4)?;
+    let height_2x = read_i32_le(dib, 8)?;
+    if width_i <= 0 || height_2x <= 1 || width_i > 256 || height_2x > 512 {
+        return Err(ExtractError::InvalidDib("invalid Icon dimensions"));
+    }
+    let width = width_i as u32;
+    let height = (height_2x as u32) / 2;
+    let bpp = read_u16_le(dib, 14)?;
+    let compression = read_u32_le(dib, 16)?;
+    if compression != 0 || !matches!(bpp, 1 | 4 | 8 | 24 | 32) {
+        return Err(ExtractError::InvalidDib("unsupported Icon DIB format"));
+    }
+    let clr_used = read_u32_le(dib, 32)? as usize;
+    let palette_entries = match bpp {
+        1 | 4 | 8 => {
+            if clr_used > 0 {
+                clr_used
+            } else {
+                1usize << bpp
+            }
+        }
+        _ => 0,
+    };
+
+    let palette_off = header_size;
+    let xor_off = palette_off
+        .checked_add(palette_entries * 4)
+        .ok_or(ExtractError::InvalidDib("icon palette overflow"))?;
+    let xor_stride = ((width as usize * bpp as usize).div_ceil(32)) * 4;
+    let and_off = xor_off
+        .checked_add(xor_stride * height as usize)
+        .ok_or(ExtractError::InvalidDib("icon XOR overflow"))?;
+    let and_stride = ((width as usize).div_ceil(32)) * 4;
+    let total_end = and_off
+        .checked_add(and_stride * height as usize)
+        .ok_or(ExtractError::InvalidDib("icon AND mask overflow"))?;
+    if total_end > dib.len() {
+        return Err(ExtractError::InvalidDib("icon DIB truncated"));
+    }
+
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for out_y in 0..height {
+        let src_row = (height - 1 - out_y) as usize;
+        let xor_row = &dib[xor_off + src_row * xor_stride..][..xor_stride];
+        let and_row = &dib[and_off + src_row * and_stride..][..and_stride];
+
+        for x in 0..width as usize {
+            let and_bit = (and_row[x / 8] >> (7 - (x % 8))) & 1;
+            let (r, g, b, _) = match bpp {
+                1 => {
+                    let bit = (xor_row[x / 8] >> (7 - (x % 8))) & 1;
+                    read_palette_entry_ext(dib, palette_off, bit as usize, palette_entries, 4)
+                }
+                4 => {
+                    let byte = xor_row[x / 2];
+                    let idx = if x % 2 == 0 { byte >> 4 } else { byte & 0x0F };
+                    read_palette_entry_ext(dib, palette_off, idx as usize, palette_entries, 4)
+                }
+                8 => read_palette_entry_ext(
+                    dib,
+                    palette_off,
+                    xor_row[x] as usize,
+                    palette_entries,
+                    4,
+                ),
+                24 => (xor_row[x * 3 + 2], xor_row[x * 3 + 1], xor_row[x * 3], 255),
+                32 => (
+                    xor_row[x * 4 + 2],
+                    xor_row[x * 4 + 1],
+                    xor_row[x * 4],
+                    xor_row[x * 4 + 3],
+                ),
+                _ => unreachable!(),
+            };
+            let dst = (out_y as usize * width as usize + x) * 4;
+            // In Win16 icons/cursors: AND=1 & XOR=0 is transparent; AND=1 & XOR!=0 is inverted outline
+            let alpha = if and_bit == 1 && r == 0 && g == 0 && b == 0 {
+                0
+            } else {
+                255
+            };
+            rgba[dst] = r;
+            rgba[dst + 1] = g;
+            rgba[dst + 2] = b;
+            rgba[dst + 3] = alpha;
+        }
+    }
+
+    Ok(DecodedBitmap {
+        id: id.to_string(),
+        width,
+        height,
+        bits_per_pixel: bpp,
+        is_icon: true,
+        rgba,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_rle_px(
+    dib: &[u8],
+    palette_off: usize,
+    palette_entries: usize,
+    pal_entry_bytes: usize,
+    width: usize,
+    height: usize,
+    top_down: bool,
+    x: usize,
+    y: usize,
+    color_idx: usize,
+    rgba: &mut [u8],
+) {
+    if x >= width || y >= height {
+        return;
+    }
+    let out_y = if top_down { y } else { height - 1 - y };
+    let (r, g, b, a) = read_palette_entry_ext(
+        dib,
+        palette_off,
+        color_idx,
+        palette_entries,
+        pal_entry_bytes,
+    );
+    let dst = (out_y * width + x) * 4;
+    rgba[dst] = r;
+    rgba[dst + 1] = g;
+    rgba[dst + 2] = b;
+    rgba[dst + 3] = a;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_rle8(
+    dib: &[u8],
+    mut pos: usize,
+    palette_off: usize,
+    palette_entries: usize,
+    pal_entry_bytes: usize,
+    width: usize,
+    height: usize,
+    top_down: bool,
+    rgba: &mut [u8],
+) {
+    // Pre-fill with palette index 0 in case Delta jumps skip background spans
+    let bg = read_palette_entry_ext(dib, palette_off, 0, palette_entries, pal_entry_bytes);
+    for px in rgba.chunks_exact_mut(4) {
+        px.copy_from_slice(&[bg.0, bg.1, bg.2, bg.3]);
+    }
+    let (mut x, mut y) = (0usize, 0usize);
+    while pos + 1 < dib.len() && y < height {
+        let count = dib[pos] as usize;
+        let val = dib[pos + 1] as usize;
+        pos += 2;
+        if count > 0 {
+            for _ in 0..count {
+                write_rle_px(
+                    dib,
+                    palette_off,
+                    palette_entries,
+                    pal_entry_bytes,
+                    width,
+                    height,
+                    top_down,
+                    x,
+                    y,
+                    val,
+                    rgba,
+                );
+                x += 1;
+            }
+        } else {
+            match val {
+                0 => {
+                    x = 0;
+                    y += 1;
+                }
+                1 => break,
+                2 => {
+                    if pos + 1 >= dib.len() {
+                        break;
+                    }
+                    x += dib[pos] as usize;
+                    y += dib[pos + 1] as usize;
+                    pos += 2;
+                }
+                n => {
+                    if pos + n > dib.len() {
+                        break;
+                    }
+                    for i in 0..n {
+                        write_rle_px(
+                            dib,
+                            palette_off,
+                            palette_entries,
+                            pal_entry_bytes,
+                            width,
+                            height,
+                            top_down,
+                            x,
+                            y,
+                            dib[pos + i] as usize,
+                            rgba,
+                        );
+                        x += 1;
+                    }
+                    pos += n + (n & 1);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_rle4(
+    dib: &[u8],
+    mut pos: usize,
+    palette_off: usize,
+    palette_entries: usize,
+    pal_entry_bytes: usize,
+    width: usize,
+    height: usize,
+    top_down: bool,
+    rgba: &mut [u8],
+) {
+    let bg = read_palette_entry_ext(dib, palette_off, 0, palette_entries, pal_entry_bytes);
+    for px in rgba.chunks_exact_mut(4) {
+        px.copy_from_slice(&[bg.0, bg.1, bg.2, bg.3]);
+    }
+    let (mut x, mut y) = (0usize, 0usize);
+    while pos + 1 < dib.len() && y < height {
+        let count = dib[pos] as usize;
+        let val = dib[pos + 1];
+        pos += 2;
+        if count > 0 {
+            let hi = (val >> 4) as usize;
+            let lo = (val & 0x0F) as usize;
+            for i in 0..count {
+                let idx = if i % 2 == 0 { hi } else { lo };
+                write_rle_px(
+                    dib,
+                    palette_off,
+                    palette_entries,
+                    pal_entry_bytes,
+                    width,
+                    height,
+                    top_down,
+                    x,
+                    y,
+                    idx,
+                    rgba,
+                );
+                x += 1;
+            }
+        } else {
+            match val as usize {
+                0 => {
+                    x = 0;
+                    y += 1;
+                }
+                1 => break,
+                2 => {
+                    if pos + 1 >= dib.len() {
+                        break;
+                    }
+                    x += dib[pos] as usize;
+                    y += dib[pos + 1] as usize;
+                    pos += 2;
+                }
+                n => {
+                    let byte_len = n.div_ceil(2);
+                    if pos + byte_len > dib.len() {
+                        break;
+                    }
+                    for i in 0..n {
+                        let b = dib[pos + i / 2];
+                        let idx = if i % 2 == 0 {
+                            (b >> 4) as usize
+                        } else {
+                            (b & 0x0F) as usize
+                        };
+                        write_rle_px(
+                            dib,
+                            palette_off,
+                            palette_entries,
+                            pal_entry_bytes,
+                            width,
+                            height,
+                            top_down,
+                            x,
+                            y,
+                            idx,
+                            rgba,
+                        );
+                        x += 1;
+                    }
+                    pos += byte_len + (byte_len & 1);
+                }
+            }
+        }
+    }
+}
+
+fn read_palette_entry_ext(
     dib: &[u8],
     palette_off: usize,
     idx: usize,
     count: usize,
+    entry_bytes: usize,
 ) -> (u8, u8, u8, u8) {
     if idx >= count {
         return (0, 0, 0, 255);
     }
-    let off = palette_off + idx * 4;
-    // Windows RGBQUAD is stored B, G, R, Reserved
+    let off = palette_off + idx * entry_bytes;
+    // Windows RGBQUAD / RGBTRIPLE is stored B, G, R[, Reserved]
     (dib[off + 2], dib[off + 1], dib[off], 255)
 }
 
@@ -527,5 +917,50 @@ mod tests {
         // Top-right pixel (out_y=0, x=1) should be palette index 2 = white (255, 255, 255, 255)
         assert_eq!(&bmp.rgba[4..8], &[255, 255, 255, 255]);
         assert_eq!(bundle.waves[0].id, "#7");
+    }
+
+    #[test]
+    fn decodes_rle4_bitmap_and_transparent_icon_dib() {
+        // 4x2 4bpp BI_RLE4 DIB
+        let mut rle = vec![0u8; 40 + 16 * 4 + 16];
+        rle[0..4].copy_from_slice(&40u32.to_le_bytes());
+        rle[4..8].copy_from_slice(&4i32.to_le_bytes());
+        rle[8..12].copy_from_slice(&2i32.to_le_bytes());
+        rle[12..14].copy_from_slice(&1u16.to_le_bytes());
+        rle[14..16].copy_from_slice(&4u16.to_le_bytes());
+        rle[16..20].copy_from_slice(&2u32.to_le_bytes()); // BI_RLE4
+        // Palette 1 = cyan (B=255, G=240, R=0), Palette 2 = red (B=0, G=0, R=255)
+        rle[40 + 4..40 + 8].copy_from_slice(&[255, 240, 0, 0]);
+        rle[40 + 8..40 + 12].copy_from_slice(&[0, 0, 255, 0]);
+        let p = 40 + 64;
+        // Row y=0 (bottom): encoded 4 pixels alternating 1 & 2, EOL, Row y=1 (top): absolute 3 pixels (2, 1, 2) + pad, EOB
+        rle[p..p + 12].copy_from_slice(&[4, 0x12, 0, 0, 0, 3, 0x21, 0x20, 0, 1, 0, 0]);
+
+        let bmp = decode_dib_to_rgba("#666", &rle).expect("decode RLE4");
+        assert_eq!((bmp.width, bmp.height, bmp.is_icon), (4, 2, false));
+        // Top-left (out_y=0, x=0) = index 2 = red
+        assert_eq!(&bmp.rgba[0..4], &[255, 0, 0, 255]);
+        // Bottom-left (out_y=1, x=0) = index 1 = cyan
+        assert_eq!(&bmp.rgba[16..20], &[0, 240, 255, 255]);
+
+        // 2x2 4bpp RT_ICON (biHeight = 4: 2 XOR rows + 2 AND mask rows)
+        let mut ico = vec![0u8; 40 + 16 * 4 + 8 + 8];
+        ico[0..4].copy_from_slice(&40u32.to_le_bytes());
+        ico[4..8].copy_from_slice(&2i32.to_le_bytes());
+        ico[8..12].copy_from_slice(&4i32.to_le_bytes()); // 2 * height
+        ico[12..14].copy_from_slice(&1u16.to_le_bytes());
+        ico[14..16].copy_from_slice(&4u16.to_le_bytes());
+        ico[40 + 4..40 + 8].copy_from_slice(&[0, 255, 0, 0]); // index 1 = green
+        let xor_off = 40 + 64;
+        // Top row (src_row=1): x=0 index 0 (transparent via AND=1), x=1 index 1 (opaque via AND=0)
+        ico[xor_off + 4] = 0x01;
+        let and_off = xor_off + 8;
+        ico[and_off + 4] = 0x80; // bit 7 = 1 (x=0 transparent), bit 6 = 0 (x=1 opaque)
+
+        let decoded_ico = decode_icon_dib_to_rgba("ICON #1", &ico).expect("decode icon");
+        assert!(decoded_ico.is_icon);
+        assert_eq!((decoded_ico.width, decoded_ico.height), (2, 2));
+        assert_eq!(decoded_ico.rgba[3], 0); // x=0 transparent
+        assert_eq!(&decoded_ico.rgba[4..8], &[0, 255, 0, 255]); // x=1 opaque green
     }
 }

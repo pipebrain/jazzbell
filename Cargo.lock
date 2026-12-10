@@ -486,18 +486,18 @@ dependencies = [
 
 [[package]]
 name = "jazzbell-extract"
-version = "0.0.10"
+version = "0.0.11"
 
 [[package]]
 name = "jazzbell-icons"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "resvg",
 ]
 
 [[package]]
 name = "jazzbell-sim"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "i_overlay",
  "i_triangle",
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "jazzbell-wasm"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "bytemuck",
  "console_error_panic_hook",

@@ -16,7 +16,7 @@ export class JazzBellAudio {
     this.paused = false;
     this.sfxVolume = 0.75;
     this.musicVolume = 0.45;
-    this.musicEnabled = true;
+    this.musicEnabled = false;
 
     this.classicBuffers = new Map();
     this.originalBuffers = []; // [{ name, buffer }]
@@ -82,6 +82,9 @@ export class JazzBellAudio {
   setMuted(muted) {
     this.muted = Boolean(muted);
     this.syncGains();
+    if (!this.muted && this.musicEnabled && this.ctx && !this.schedulerTimer) {
+      this.startMusicScheduler();
+    }
   }
 
   setSfxVolume(vol01) {
@@ -97,7 +100,7 @@ export class JazzBellAudio {
   setMusicEnabled(enabled) {
     this.musicEnabled = Boolean(enabled);
     this.syncGains();
-    if (this.musicEnabled && this.ctx && !this.schedulerTimer) {
+    if (this.musicEnabled && !this.muted && this.ctx && !this.schedulerTimer) {
       this.startMusicScheduler();
     }
   }

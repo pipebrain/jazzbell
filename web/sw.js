@@ -1,4 +1,4 @@
-const CACHE_NAME = "jazzbell-pwa-v0.0.11";
+const CACHE_NAME = "jazzbell-pwa-v0.0.12";
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",

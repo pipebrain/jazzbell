@@ -197,6 +197,8 @@ async function boot() {
   const btnScores = document.getElementById("btn-scores");
   const btnMute = document.getElementById("btn-mute");
   const muteLabel = document.getElementById("mute-label");
+  const btnMusic = document.getElementById("btn-music");
+  const musicLabel = document.getElementById("music-label");
   const btnSettings = document.getElementById("btn-open-settings");
   const btnImportPrompt = document.getElementById("btn-import-prompt");
   const originalNotice = document.getElementById("original-notice");
@@ -680,13 +682,26 @@ async function boot() {
     unlockAudio();
     const nextMuted = !audio.muted;
     audio.setMuted(nextMuted);
-    btnMute.setAttribute("aria-pressed", String(nextMuted));
     muteLabel.textContent = nextMuted ? "Muted" : "On";
   });
 
-  chkMusic.addEventListener("change", () => {
+  const setMusicState = (enabled) => {
     unlockAudio();
-    audio.setMusicEnabled(chkMusic.checked);
+    audio.setMusicEnabled(enabled);
+    chkMusic.checked = audio.musicEnabled;
+    if (musicLabel) {
+      musicLabel.textContent = audio.musicEnabled ? "On" : "Off";
+    }
+  };
+
+  if (btnMusic) {
+    btnMusic.addEventListener("click", () => {
+      setMusicState(!audio.musicEnabled);
+    });
+  }
+
+  chkMusic.addEventListener("change", () => {
+    setMusicState(chkMusic.checked);
   });
 
   const bindRange = (slider, cb) => {

@@ -2,7 +2,7 @@
   "id": "./",
   "name": "JazzBell",
   "short_name": "JazzBell",
-  "version": "0.0.12",
+  "version": "0.0.13",
   "description": "Rust + WebGPU + WebAssembly engine with freeware clean-room Classic 1992, overhauled Modern, and Bring-Your-Own Original JezzBall modes.",
   "start_url": "./",
   "scope": "./",

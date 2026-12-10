@@ -440,7 +440,7 @@ async function boot() {
       r.checked = r.value === targetVal;
     });
     chkCornerFix.checked = mode === "modern";
-    chkAtomCollide.checked = mode === "modern";
+    chkAtomCollide.checked = true;
   };
 
   document.querySelectorAll('input[name="game-edition"]').forEach((radio) => {

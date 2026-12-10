@@ -130,7 +130,7 @@ impl Default for PhysicsMode {
     fn default() -> Self {
         Self::Classic1992 {
             corner_bounce_fix: true,
-            atom_collisions: false,
+            atom_collisions: true,
         }
     }
 }
@@ -897,6 +897,8 @@ impl Chamber {
     }
 
     fn resolve_atom_pair_collisions(&mut self, events: &mut Vec<SimEvent>) {
+        let classic_grid_45 = matches!(self.physics_mode, PhysicsMode::Classic1992 { .. })
+            && !self.splitter_mode.uses_planar_vector();
         let len = self.atoms.len();
         for i in 0..len {
             for j in (i + 1)..len {
@@ -910,19 +912,71 @@ impl Chamber {
                     let ny = dy / dist;
 
                     let overlap = 0.5 * (min_dist - dist);
-                    self.atoms[i].x -= nx * overlap;
-                    self.atoms[i].y -= ny * overlap;
-                    self.atoms[j].x += nx * overlap;
-                    self.atoms[j].y += ny * overlap;
+                    let cand_ix = self.atoms[i].x - nx * overlap;
+                    let cand_iy = self.atoms[i].y - ny * overlap;
+                    let cand_jx = self.atoms[j].x + nx * overlap;
+                    let cand_jy = self.atoms[j].y + ny * overlap;
+
+                    if self.splitter_mode.uses_planar_vector()
+                        || !self.circle_hits_solid(cand_ix, cand_iy, self.atoms[i].radius)
+                    {
+                        self.atoms[i].x = cand_ix.clamp(
+                            self.atoms[i].radius,
+                            self.cols as f32 - self.atoms[i].radius,
+                        );
+                        self.atoms[i].y = cand_iy.clamp(
+                            self.atoms[i].radius,
+                            self.rows as f32 - self.atoms[i].radius,
+                        );
+                    }
+                    if self.splitter_mode.uses_planar_vector()
+                        || !self.circle_hits_solid(cand_jx, cand_jy, self.atoms[j].radius)
+                    {
+                        self.atoms[j].x = cand_jx.clamp(
+                            self.atoms[j].radius,
+                            self.cols as f32 - self.atoms[j].radius,
+                        );
+                        self.atoms[j].y = cand_jy.clamp(
+                            self.atoms[j].radius,
+                            self.rows as f32 - self.atoms[j].radius,
+                        );
+                    }
 
                     let dvx = self.atoms[i].vx - self.atoms[j].vx;
                     let dvy = self.atoms[i].vy - self.atoms[j].vy;
                     let rel_norm = dvx * nx + dvy * ny;
                     if rel_norm > 0.0 {
-                        self.atoms[i].vx -= rel_norm * nx;
-                        self.atoms[i].vy -= rel_norm * ny;
-                        self.atoms[j].vx += rel_norm * nx;
-                        self.atoms[j].vy += rel_norm * ny;
+                        if classic_grid_45 {
+                            // Authentic 1992 45-degree axis-swapping bounce (preserves exact ±S diagonal velocities!)
+                            if (dx.abs() - dy.abs()).abs() <= 0.10 {
+                                let (ivx, ivy) = (self.atoms[i].vx, self.atoms[i].vy);
+                                self.atoms[i].vx = self.atoms[j].vx;
+                                self.atoms[i].vy = self.atoms[j].vy;
+                                self.atoms[j].vx = ivx;
+                                self.atoms[j].vy = ivy;
+                            } else if dx.abs() > dy.abs() {
+                                if (self.atoms[i].vx - self.atoms[j].vx) * dx > 0.0 {
+                                    let tmp = self.atoms[i].vx;
+                                    self.atoms[i].vx = self.atoms[j].vx;
+                                    self.atoms[j].vx = tmp;
+                                } else {
+                                    self.atoms[i].vx = -self.atoms[i].vx;
+                                    self.atoms[j].vx = -self.atoms[j].vx;
+                                }
+                            } else if (self.atoms[i].vy - self.atoms[j].vy) * dy > 0.0 {
+                                let tmp = self.atoms[i].vy;
+                                self.atoms[i].vy = self.atoms[j].vy;
+                                self.atoms[j].vy = tmp;
+                            } else {
+                                self.atoms[i].vy = -self.atoms[i].vy;
+                                self.atoms[j].vy = -self.atoms[j].vy;
+                            }
+                        } else {
+                            self.atoms[i].vx -= rel_norm * nx;
+                            self.atoms[i].vy -= rel_norm * ny;
+                            self.atoms[j].vx += rel_norm * nx;
+                            self.atoms[j].vy += rel_norm * ny;
+                        }
                         events.push(SimEvent::AtomBounced {
                             x: (self.atoms[i].x + self.atoms[j].x) * 0.5,
                             y: (self.atoms[i].y + self.atoms[j].y) * 0.5,
@@ -1612,6 +1666,49 @@ mod tests {
             chamber.cell(8, 10),
             Cell::Wall,
             "Outer boundary wall bordering active space must remain intact"
+        );
+    }
+
+    #[test]
+    fn classic_and_planar_atoms_bounce_off_each_other_by_default() {
+        let mut chamber = Chamber::new(1, PhysicsMode::default());
+        chamber.atoms = vec![
+            Atom {
+                x: 10.0,
+                y: 10.0,
+                vx: 9.2,
+                vy: 9.2,
+                radius: 0.44,
+                mass_scale: 1.0,
+                phase: 0.0,
+            },
+            Atom {
+                x: 10.75,
+                y: 10.1,
+                vx: -9.2,
+                vy: 9.2,
+                radius: 0.44,
+                mass_scale: 1.0,
+                phase: 0.0,
+            },
+        ];
+
+        let events = chamber.step(0.02);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SimEvent::AtomBounced { .. })),
+            "Colliding atoms must emit AtomBounced by default"
+        );
+        assert!(
+            chamber.atoms[0].vx < 0.0 && chamber.atoms[1].vx > 0.0,
+            "Atoms colliding horizontally must reverse vx: {:?}",
+            chamber.atoms
+        );
+        assert_eq!(
+            (chamber.atoms[0].vx.abs(), chamber.atoms[0].vy.abs()),
+            (9.2, 9.2),
+            "Classic 1992 grid collision must preserve exact 45-degree speed components"
         );
     }
 }

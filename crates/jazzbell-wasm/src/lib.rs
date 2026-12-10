@@ -528,7 +528,7 @@ impl JazzBellEngine {
                 self.chamber.vortex_enabled = false;
                 PhysicsMode::Classic1992 {
                     corner_bounce_fix: false,
-                    atom_collisions: false,
+                    atom_collisions: true,
                 }
             }
             VisualEdition::Modern => PhysicsMode::ModernArcade,

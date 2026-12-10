@@ -148,23 +148,79 @@ impl PlanarArena {
             .any(|shape| point_in_shape(p, shape))
     }
 
-    /// Option A Auto-Flush Launch Origin Resolver on 2D `active_shapes`:
-    /// Rejects clicks outside `active_shapes` (on walls or captured regions) and nudges
-    /// clicks within `(0.02 .. 0.502)` cells of a parallel/near-parallel active boundary
-    /// edge out to `0.502` cells so the new `1.0`-cell beam runs flush edge-to-edge.
+    /// Option A Auto-Flush & Collinear Stub-Continuation Launch Origin Resolver on 2D `active_shapes`:
+    /// 1. **Collinear Partial-Stub Snap:** Clicking on or in front of a `1.0`-cell broken partial wall's
+    ///    90-degree butt-cap (at matching beam angle) snaps dead-center onto the stub's centerline so
+    ///    continuing a half-shattered wall never produces a stair-step jog.
+    /// 2. **Bidirectional Parallel Flush-Snap:** Clicking within `0.78` cells of a parallel active wall
+    ///    snaps to `0.498` cells so adjacent parallel walls fuse edge-to-edge without `1px` dark cracks.
     pub fn resolve_launch_origin(&self, raw: Pt, angle_rad: f32) -> Option<Pt> {
+        let dir = [angle_rad.cos(), angle_rad.sin()];
+        // Kiss 0.002 cells (0.08 px) into parallel active faces so 2D CSG seals watertight with zero sliver gap!
+        let parallel_clearance = VECTOR_WALL_HALF_THICK - 2e-3;
+        let parallel_pull_band = VECTOR_WALL_HALF_THICK + 0.28; // 0.78 cells
+        let angled_clearance = 0.08f32;
+
+        // First check if `raw` (even if clicked up to 0.25 cells onto the broken tip itself!) continues a partial stub
+        if let Some((stub_shape_idx, stub_pt)) = self.find_collinear_stub_continuation(raw, dir) {
+            let host_shape = &self.active_shapes[stub_shape_idx];
+            if self.passes_clearance_postcheck(stub_pt, dir, host_shape) {
+                return Some(stub_pt);
+            }
+        }
+
         let shape_idx = self
             .active_shapes
             .iter()
             .position(|shape| point_in_shape(raw, shape))?;
         let host_shape = &self.active_shapes[shape_idx];
 
-        let dir = [angle_rad.cos(), angle_rad.sin()];
-        // Kiss 0.002 cells (0.08 px) into parallel active faces so 2D CSG seals watertight with zero sliver gap!
-        let parallel_clearance = VECTOR_WALL_HALF_THICK - 2e-3;
-        let angled_clearance = 0.08f32;
-
         let mut p = raw;
+
+        // Pull near-parallel clicks in `(0.498 ..= 0.78)` flush against the nearest parallel wall
+        // so double walls fuse cleanly instead of leaving a 1-pixel dark captured hairline seam.
+        let mut best_pull: Option<(f32, Pt)> = None;
+        for contour in host_shape {
+            let n = contour.len();
+            if n < 3 {
+                continue;
+            }
+            for i in 0..n {
+                let a = contour[i];
+                let b = contour[(i + 1) % n];
+                let edx = b[0] - a[0];
+                let edy = b[1] - a[1];
+                let elen = edx.hypot(edy);
+                if elen <= WALL_FULL_THICK + 0.05 {
+                    continue;
+                }
+                let tw = [edx / elen, edy / elen];
+                let inward_n = [-tw[1], tw[0]];
+                let sin_phi = cross2(dir, tw).abs();
+                if sin_phi < 0.20 {
+                    let (dist, closest) = dist_and_closest_on_seg(p, a, b);
+                    if dist > parallel_clearance && dist <= parallel_pull_band {
+                        let dx = (p[0] - closest[0]) / dist;
+                        let dy = (p[1] - closest[1]) / dist;
+                        if dx * inward_n[0] + dy * inward_n[1] > 0.92 {
+                            let pulled = [
+                                closest[0] + inward_n[0] * parallel_clearance,
+                                closest[1] + inward_n[1] * parallel_clearance,
+                            ];
+                            if best_pull.is_none_or(|(bd, _)| dist < bd)
+                                && point_in_shape(pulled, host_shape)
+                            {
+                                best_pull = Some((dist, pulled));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, pulled_pt)) = best_pull {
+            p = pulled_pt;
+        }
+
         for _ in 0..3 {
             for contour in host_shape {
                 let n = contour.len();
@@ -210,9 +266,16 @@ impl PlanarArena {
             }
         }
 
-        // Verify the snapped origin still lies inside the same active component and satisfies parallel clearance
-        if !point_in_shape(p, host_shape) {
+        if !self.passes_clearance_postcheck(p, dir, host_shape) {
             return None;
+        }
+
+        Some(p)
+    }
+
+    fn passes_clearance_postcheck(&self, p: Pt, dir: Pt, host_shape: &PolyShape) -> bool {
+        if !point_in_shape(p, host_shape) {
+            return false;
         }
         for contour in host_shape {
             let n = contour.len();
@@ -235,12 +298,91 @@ impl PlanarArena {
                 };
                 let (dist, _) = dist_and_closest_on_seg(p, a, b);
                 if dist < req {
-                    return None;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Detects `1.0`-cell flat peninsula butt-caps aligned with `dir` and snaps `raw` onto the
+    /// stub's exact centerline when `raw` lies on or in unobstructed view of the broken tip.
+    fn find_collinear_stub_continuation(&self, raw: Pt, dir: Pt) -> Option<(usize, Pt)> {
+        let mut best: Option<(f32, usize, Pt)> = None;
+
+        for (shape_idx, shape) in self.active_shapes.iter().enumerate() {
+            for contour in shape {
+                let n = contour.len();
+                if n < 4 {
+                    continue;
+                }
+                for i in 0..n {
+                    let a = contour[i];
+                    let b = contour[(i + 1) % n];
+                    let edx = b[0] - a[0];
+                    let edy = b[1] - a[1];
+                    let elen = edx.hypot(edy);
+                    if !(0.82..=1.18).contains(&elen) {
+                        continue;
+                    }
+                    let tw = [edx / elen, edy / elen];
+                    let inward_n = [-tw[1], tw[0]];
+
+                    // Aiming direction must be collinear with the partial stub's axis (within ~3.6 deg)
+                    let align = (dir[0] * inward_n[0] + dir[1] * inward_n[1]).abs();
+                    if align < 0.998 {
+                        continue;
+                    }
+
+                    // Adjacent peninsula side walls must turn ~90 degrees back along `±inward_n`
+                    let prev = contour[(i + n - 1) % n];
+                    let next = contour[(i + 2) % n];
+                    let p_dx = a[0] - prev[0];
+                    let p_dy = a[1] - prev[1];
+                    let p_len = p_dx.hypot(p_dy);
+                    let n_dx = next[0] - b[0];
+                    let n_dy = next[1] - b[1];
+                    let n_len = n_dx.hypot(n_dy);
+                    if p_len < 0.15 || n_len < 0.15 {
+                        continue;
+                    }
+                    let p_par = ((p_dx * inward_n[0] + p_dy * inward_n[1]) / p_len).abs();
+                    let n_par = ((n_dx * inward_n[0] + n_dy * inward_n[1]) / n_len).abs();
+                    if p_par < 0.94 || n_par < 0.94 {
+                        continue;
+                    }
+
+                    let cap_mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+                    let rel = [raw[0] - cap_mid[0], raw[1] - cap_mid[1]];
+                    let along = rel[0] * inward_n[0] + rel[1] * inward_n[1];
+                    let lateral = rel[0] * tw[0] + rel[1] * tw[1];
+
+                    if along < -0.25 || lateral.abs() > VECTOR_WALL_HALF_THICK + 0.14 {
+                        continue;
+                    }
+
+                    let clamped_along = along.max(0.10);
+                    let cand = [
+                        cap_mid[0] + inward_n[0] * clamped_along,
+                        cap_mid[1] + inward_n[1] * clamped_along,
+                    ];
+                    if !point_in_shape(cand, shape) {
+                        continue;
+                    }
+
+                    // Confirm unobstructed line-of-sight straight back from `cand` into this butt-cap
+                    if let Some((hit_t, _, _)) =
+                        self.cast_to_active_boundary(cand, [-inward_n[0], -inward_n[1]])
+                        && (hit_t - clamped_along).abs() <= 0.05
+                        && best.is_none_or(|(best_d, _, _)| clamped_along < best_d)
+                    {
+                        best = Some((clamped_along, shape_idx, cand));
+                    }
                 }
             }
         }
 
-        Some(p)
+        best.map(|(_, idx, pt)| (idx, pt))
     }
 
     /// Casts a ray from `origin` along `dir` to the nearest boundary contour edge of `active_shapes`.
@@ -397,6 +539,7 @@ impl PlanarArena {
         }
 
         self.active_shapes = next_active;
+        simplify_shapes(&mut self.active_shapes, 2.5e-3);
         self.rebuild_derived_wall_and_captured_meshes();
 
         let total_area = (self.width * self.height).max(1.0);
@@ -434,10 +577,12 @@ impl PlanarArena {
         // `Wall = non_active ∩ active_halo` (automatically dissolves all buried walls > 1.0 cell from active space!)
         self.wall_shapes =
             non_active.overlay(&active_halo, OverlayRule::Intersect, FillRule::EvenOdd);
+        simplify_shapes(&mut self.wall_shapes, 2.5e-3);
 
         // `Captured = non_active \ active_halo`
         self.captured_shapes =
             non_active.overlay(&active_halo, OverlayRule::Difference, FillRule::EvenOdd);
+        simplify_shapes(&mut self.captured_shapes, 2.5e-3);
 
         self.captured_void_area = self.captured_shapes.iter().map(|s| shape_net_area(s)).sum();
         self.cleared_ratio = (1.0 - (active_area / total_area)).clamp(0.0, 1.0);
@@ -636,6 +781,59 @@ fn build_trimmed_beam(
         da,
         db,
     })
+}
+
+fn simplify_shapes(shapes: &mut Vec<PolyShape>, eps: f32) {
+    for shape in shapes.iter_mut() {
+        for contour in shape.iter_mut() {
+            simplify_contour(contour, eps);
+        }
+        shape.retain(|c| c.len() >= 3);
+    }
+    shapes.retain(|s| !s.is_empty() && shape_net_area(s) >= 0.01);
+}
+
+fn simplify_contour(contour: &mut PolyContour, eps: f32) {
+    loop {
+        if contour.len() <= 3 {
+            break;
+        }
+        let mut changed = false;
+        let mut i = 0;
+        while i < contour.len() && contour.len() > 3 {
+            let n = contour.len();
+            let prev = contour[(i + n - 1) % n];
+            let curr = contour[i];
+            let next = contour[(i + 1) % n];
+
+            let d_prev = (curr[0] - prev[0]).hypot(curr[1] - prev[1]);
+            let d_next = (next[0] - curr[0]).hypot(next[1] - curr[1]);
+            if d_prev < eps || d_next < eps {
+                contour.remove(i);
+                changed = true;
+                continue;
+            }
+
+            let cx = next[0] - prev[0];
+            let cy = next[1] - prev[1];
+            let chord_len = cx.hypot(cy);
+            if chord_len > eps {
+                let v1 = [curr[0] - prev[0], curr[1] - prev[1]];
+                let v2 = [next[0] - curr[0], next[1] - curr[1]];
+                let forward = v1[0] * v2[0] + v1[1] * v2[1] > 0.0;
+                let perp_dist = (v1[0] * cy - v1[1] * cx).abs() / chord_len;
+                if forward && perp_dist < eps {
+                    contour.remove(i);
+                    changed = true;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 fn triangulate_shapes(shapes: &[PolyShape]) -> Vec<[Pt; 3]> {
@@ -1038,6 +1236,59 @@ mod tests {
             arena.cleared_ratio > 0.75,
             "Surrounding a compact floating island must exceed 75% cleared (got {:.4})",
             arena.cleared_ratio
+        );
+    }
+
+    #[test]
+    fn partial_stub_continuation_lines_up_collinearly_and_parallel_shot_has_zero_hairline_gap() {
+        let mut arena = PlanarArena::new(28.0, 20.0);
+        let atoms = [[4.0f32, 16.0], [22.0, 4.0]];
+        let angle_45 = std::f32::consts::FRAC_PI_4; // 45 deg (`\`)
+
+        // Replicate user's v0.0.11 trace t=20314: fire at (13.74, 6.13), shatter bottom-right ray, anchor top-left stub!
+        assert!(arena.fire_sloped_wall([13.74, 6.13], angle_45));
+        arena.active_rays.retain(|r| r.target_hit[1] < 1.0); // keep only top-left ray hitting y=0
+        let top_stub_ray = arena.active_rays.remove(0);
+        arena.anchor_ray_and_recompute(&top_stub_ray, &atoms);
+
+        // User's t=20417 click at (14.20, 6.80) (0.15 cells off-axis in front of the broken stub tip)
+        // must snap collinearly onto the stub's y - x = -7.61 axis with zero stair-step jog!
+        let snapped_cont = arena
+            .resolve_launch_origin([14.20, 6.80], angle_45)
+            .expect("Continuation click near partial stub tip must resolve");
+        assert!(
+            ((snapped_cont[1] - snapped_cont[0]) - (6.13 - 13.74)).abs() < 1e-3,
+            "Continuation origin {snapped_cont:?} must align exactly with partial stub axis y-x=-7.61"
+        );
+        instant_fire_and_anchor(&mut arena, [14.20, 6.80], angle_45, &atoms);
+
+        // Resulting wall must be a single clean straight diagonal beam clipping `(28, 20)` (5 border corners,
+        // ZERO interior stair-step or 1-ULP seam vertices anywhere in the chamber!)
+        assert_eq!(arena.wall_shapes.len(), 1);
+        assert_eq!(
+            arena.wall_shapes[0][0].len(),
+            5,
+            "Continued partial wall must fuse with zero interior seam vertices, got {:?}",
+            arena.wall_shapes[0][0]
+        );
+        for v in &arena.wall_shapes[0][0] {
+            let on_arena_border = v[0] < 1e-3
+                || (v[0] - 28.0).abs() < 1e-3
+                || v[1] < 1e-3
+                || (v[1] - 20.0).abs() < 1e-3;
+            assert!(
+                on_arena_border,
+                "Every vertex of the continued straight wall must lie on the outer arena border, found interior jog {v:?}"
+            );
+        }
+
+        // User's t=20725 parallel click at (14.78, 5.91) (~0.54 cells from wall face) must pull flush (0.498)
+        // leaving zero dark captured hairline seam down the middle of the double wall!
+        instant_fire_and_anchor(&mut arena, [14.78, 5.91], angle_45, &atoms);
+        assert!(
+            arena.captured_shapes.is_empty(),
+            "Adjacent parallel wall must fuse flush without a captured hairline crack: {:?}",
+            arena.captured_shapes
         );
     }
 }
